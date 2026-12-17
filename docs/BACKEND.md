@@ -54,6 +54,59 @@ export RUNCOACH_DATA_DIR=./devdata RUNCOACH_ADMIN_USER=dev RUNCOACH_ADMIN_PASSWO
 6. **Backups.** Everything is in `/data` (`runcoach.db`, `vapid_private.pem`, `session_secret`).
    Use `sqlite3 runcoach.db ".backup snap.db"`, and don't copy the live file while it is in WAL mode.
 
+## Configuration reference (environment variables)
+
+| Variable | Default | Required | Purpose |
+|---|---|---|---|
+| `RUNCOACH_PUBLIC_URL` | `http://localhost:8080` | yes | URL the browser uses. Drives ICS links and the Strava OAuth callback |
+| `RUNCOACH_ADMIN_USER` / `_NAME` / `_PASSWORD` | `admin` / `Admin` / – | first start | First admin, created only when the DB has no users |
+| `RUNCOACH_SESSION_SECRET` | generated into `/data/session_secret` | no | Signs session cookies. Changing it logs everyone out |
+| `RUNCOACH_DATA_DIR` | `./data` (`/data` in Docker) | no | DB, VAPID key, session secret, audits |
+| `RUNCOACH_COOKIE_SECURE` | `0` | behind HTTPS | Secure flag on the session cookie |
+| `RUNCOACH_SYNC_INTERVAL_MIN` | `60` | no | Background sync + replan for all active athletes (`0` = off) |
+| `RUNCOACH_VAPID_CONTACT` | `mailto:admin@example.com` | for push | Contact in Web Push VAPID claims |
+| `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` | – | no | Strava app. An admin can also set these in Settings |
+| `RUNCOACH_LLM_PROVIDER` | auto | for chat | `anthropic` (native Claude API) or `openai` (OpenAI-compatible) |
+| `RUNCOACH_LLM_KEY` | – | for chat | API key (`sk-ant-...` for Claude) |
+| `RUNCOACH_LLM_MODEL` | `claude-sonnet-5-5` (anthropic) | for chat | Model ID |
+| `RUNCOACH_LLM_URL` | `https://api.anthropic.com` (anthropic) | openai | Base URL. For `openai` it must include `/v1` |
+| `RUNCOACH_LLM_MAX_TOKENS` | `1024` | no | Max reply length |
+| `RUNCOACH_AGY_ENABLED` / `_BIN` / `_MODEL` | off | no | AI review step in `engine/audit.py` |
+| `RUNCOACH_LOG_LEVEL` | `INFO` | no | Python log level |
+
+Per-athlete settings live in the DB and are set in the UI (preferences, goal, integrations) or via `manage.py set-athlete`
+(profile fields: `sex`, `hr_max`, `hr_rest`, `watch_platform`, `watch_model`, `weather_lat`, `weather_lon`).
+
+## Coach chat (LLM)
+
+The Coach tab sends a system prompt (athlete name, VDOT, CTL/ATL, ACWR/risk band, the next 7 days of planned
+workouts) plus the last 12 chat messages to an LLM. Without configuration it replies with a fixed "not configured" message.
+**Privacy:** with a cloud provider that training data leaves your server. Use a local model if that matters.
+
+**Claude (recommended): native Messages API**
+1. Create an API key in the Claude Console (platform.claude.com → API keys) and add credit. A claude.ai
+   Pro/Max subscription does **not** include API access; the API is billed separately per token.
+2. Set:
+   ```
+   RUNCOACH_LLM_PROVIDER=anthropic
+   RUNCOACH_LLM_KEY=sk-ant-...
+   RUNCOACH_LLM_MODEL=claude-sonnet-5-5      # or claude-haiku-5-5 (cheapest), claude-opus-5-5
+   ```
+3. Restart the container. Check: send a message in the Coach tab. Errors are shown in the chat (e.g. `Claude API 401`).
+
+   Rough cost: one chat turn is ~1-2k input + ~300 output tokens, so well under $0.01 with Sonnet 5.5
+   ($2 / $10 per MTok in/out at the time of writing).
+   Anthropic's OpenAI-compatible endpoint (`https://api.anthropic.com/v1/`) works with `provider=openai` too,
+   but Anthropic positions it for testing, so the native provider is used here.
+
+**Local / other (OpenAI-compatible)**: e.g. Ollama:
+```
+RUNCOACH_LLM_PROVIDER=openai
+RUNCOACH_LLM_URL=http://ollama:11434/v1
+RUNCOACH_LLM_MODEL=qwen2.5:14b
+RUNCOACH_LLM_KEY=            # empty if the server needs none
+```
+
 ## Still missing / stubbed (UI shows it, backend does not do it yet)
 
 - **Watch push** (`push_to_watch`): structured workouts to Garmin Connect / Apple Watch. Not implemented;
@@ -61,7 +114,7 @@ export RUNCOACH_DATA_DIR=./devdata RUNCOACH_ADMIN_USER=dev RUNCOACH_ADMIN_PASSWO
 - **Telegram** notifications/bot (`telegram_chat_id` is stored but unused). `engine/audit.py` refers to a
   `TG_NOTIFY_BIN` that is not in the repo.
 - **External calendar ICS import** (`external_calendar_ics_url`, `sync_external_calendar`): stored, not read.
-- **Coach chat**: only active when an OpenAI-compatible endpoint is configured. The original "agy" integration is unknown.
+- **Coach chat**: works once an LLM is configured (see above). It has no tools: it can't change the plan, only advise. The original "agy" integration is unknown.
 - **Morning reminder / weekly summary** notifications (the `morning`/`weekly` kinds in `notifications_view`): no scheduler.
 - **Static assets**: `web/static/apple-touch-icon.jpg` and `manifest.json` are referenced but missing.
   The backend serves a generated SVG icon and manifest as a fallback.

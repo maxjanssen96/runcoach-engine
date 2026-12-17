@@ -388,32 +388,81 @@ class RunCoachService:
         return n
 
     # ------------------------------------------------------------------ coach chat (optional LLM)
-    def coach_reply(self, athlete_id: str, message: str) -> str:
+    @staticmethod
+    def llm_config() -> dict[str, str]:
+        """Coach-chat LLM settings from env. provider: 'anthropic' (native Claude API) or 'openai' (any
+        OpenAI-compatible /chat/completions endpoint, e.g. Ollama, vLLM, LiteLLM, OpenRouter)."""
         import os
 
-        url = os.environ.get("RUNCOACH_LLM_URL", "").rstrip("/")
-        if not url:
-            return ("De coach-chat is nog niet gekoppeld aan een taalmodel op deze server. "
-                    "Zet RUNCOACH_LLM_URL / RUNCOACH_LLM_MODEL (OpenAI-compatibel) om hem te activeren.")
+        provider = os.environ.get("RUNCOACH_LLM_PROVIDER", "").strip().lower()
+        url = os.environ.get("RUNCOACH_LLM_URL", "").strip().rstrip("/")
+        key = os.environ.get("RUNCOACH_LLM_KEY", "").strip()
+        if not provider:
+            provider = "anthropic" if ("anthropic.com" in url or key.startswith("sk-ant-")) else ("openai" if url else "")
+        if provider == "anthropic" and not url:
+            url = "https://api.anthropic.com"
+        return {
+            "provider": provider,
+            "url": url,
+            "key": key,
+            "model": os.environ.get("RUNCOACH_LLM_MODEL", "").strip()
+            or ("claude-sonnet-5-5" if provider == "anthropic" else ""),
+            "max_tokens": os.environ.get("RUNCOACH_LLM_MAX_TOKENS", "1024"),
+        }
+
+    def _coach_context(self, athlete_id: str) -> str:
         athlete = self.db.get_athlete(athlete_id)
         snap = self.get_snapshot(athlete_id)
         upcoming = self.db.list_planned_workouts(athlete_id, date.today(), date.today() + timedelta(days=7))
-        ctx = (
+        return (
             f"Atleet {athlete.name}, VDOT {athlete.vdot:.1f}, CTL {snap.ctl:.0f}, ATL {snap.atl:.0f}, "
             f"ACWR {snap.acwr:.2f} ({snap.risk_band}). Komende week: "
             + "; ".join(f"{w.scheduled_date:%a %d-%m} {w.title} {w.total_duration_sec // 60}min" for w in upcoming)
         )
-        history = self.db.list_coach_messages(athlete_id, limit=12)
-        msgs = [{"role": "system", "content": "Je bent een nuchtere Nederlandse hardloopcoach. Context: " + ctx}]
-        msgs += [{"role": m["role"], "content": m["content"]} for m in history]
-        msgs.append({"role": "user", "content": message})
+
+    def coach_reply(self, athlete_id: str, message: str) -> str:
+        cfg = self.llm_config()
+        if not cfg["provider"] or (cfg["provider"] == "anthropic" and not cfg["key"]):
+            return ("De coach-chat is nog niet gekoppeld aan een taalmodel op deze server. "
+                    "Zie docs/BACKEND.md \u2192 'Coach chat (LLM)' voor de instellingen.")
+        system = ("Je bent een nuchtere Nederlandse hardloopcoach. Antwoord kort en concreet. "
+                  "Context: " + self._coach_context(athlete_id))
+        turns: list[dict[str, str]] = []
+        for m in self.db.list_coach_messages(athlete_id, limit=12):
+            role = "assistant" if m["role"] == "assistant" else "user"
+            if turns and turns[-1]["role"] == role:  # Claude requires strictly alternating turns
+                turns[-1]["content"] += "\n\n" + m["content"]
+            else:
+                turns.append({"role": role, "content": m["content"]})
+        while turns and turns[0]["role"] != "user":
+            turns.pop(0)
+        if turns and turns[-1]["role"] == "user":
+            turns[-1]["content"] += "\n\n" + message
+        else:
+            turns.append({"role": "user", "content": message})
+        max_tokens = int(cfg["max_tokens"] or 1024)
+
+        if cfg["provider"] == "anthropic":
+            r = httpx.post(
+                f"{cfg['url']}/v1/messages",
+                headers={"x-api-key": cfg["key"], "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                json={"model": cfg["model"], "max_tokens": max_tokens, "system": system, "messages": turns},
+                timeout=90,
+            )
+            if r.status_code >= 400:
+                raise RuntimeError(f"Claude API {r.status_code}: {r.text[:300]}")
+            return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text").strip()
+
+        headers = {"Authorization": f"Bearer {cfg['key']}"} if cfg["key"] else {}
         r = httpx.post(
-            f"{url}/chat/completions",
-            json={"model": os.environ.get("RUNCOACH_LLM_MODEL", ""), "messages": msgs},
-            headers={"Authorization": f"Bearer {os.environ.get('RUNCOACH_LLM_KEY', '')}"},
-            timeout=60,
+            f"{cfg['url']}/chat/completions",
+            json={"model": cfg["model"], "max_tokens": max_tokens,
+                  "messages": [{"role": "system", "content": system}] + turns},
+            headers=headers,
+            timeout=90,
         )
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise RuntimeError(f"LLM API {r.status_code}: {r.text[:300]}")
         return r.json()["choices"][0]["message"]["content"]
 
 
