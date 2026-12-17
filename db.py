@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS garmin_pushes (
     scheduled_date TEXT NOT NULL,
     workout_id TEXT NOT NULL,
     digest TEXT NOT NULL,
+    schedule_id TEXT NOT NULL DEFAULT '',
     pushed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (athlete_id, scheduled_date)
 );
@@ -320,6 +321,9 @@ class Database:
                 conn.execute("ALTER TABLE athletes ADD COLUMN weather_location TEXT NOT NULL DEFAULT ''")
             if "garmin_api_key" not in cols:
                 conn.execute("ALTER TABLE athletes ADD COLUMN garmin_api_key TEXT NOT NULL DEFAULT ''")
+            gp_cols = {r[1] for r in conn.execute("PRAGMA table_info(garmin_pushes)").fetchall()}
+            if gp_cols and "schedule_id" not in gp_cols:
+                conn.execute("ALTER TABLE garmin_pushes ADD COLUMN schedule_id TEXT NOT NULL DEFAULT ''")
             act_cols = {
                 r["name"]
                 for r in conn.execute("PRAGMA table_info(activities)").fetchall()
@@ -1245,21 +1249,27 @@ class Database:
     def get_garmin_pushes(self, athlete_id: str) -> dict[str, dict]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT scheduled_date, workout_id, digest FROM garmin_pushes WHERE athlete_id = ?",
+                "SELECT scheduled_date, workout_id, digest, schedule_id FROM garmin_pushes WHERE athlete_id = ?",
                 (athlete_id,),
             ).fetchall()
-        return {r["scheduled_date"]: {"workout_id": r["workout_id"], "digest": r["digest"]} for r in rows}
+        return {
+            r["scheduled_date"]: {"workout_id": r["workout_id"], "digest": r["digest"], "schedule_id": r["schedule_id"]}
+            for r in rows
+        }
 
-    def set_garmin_push(self, athlete_id: str, scheduled_date: str, workout_id: str, digest: str) -> None:
+    def set_garmin_push(
+        self, athlete_id: str, scheduled_date: str, workout_id: str, digest: str, schedule_id: str = ""
+    ) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO garmin_pushes (athlete_id, scheduled_date, workout_id, digest)
-                VALUES (?,?,?,?)
+                INSERT INTO garmin_pushes (athlete_id, scheduled_date, workout_id, digest, schedule_id)
+                VALUES (?,?,?,?,?)
                 ON CONFLICT(athlete_id, scheduled_date) DO UPDATE SET
-                    workout_id=excluded.workout_id, digest=excluded.digest, pushed_at=CURRENT_TIMESTAMP
+                    workout_id=excluded.workout_id, digest=excluded.digest,
+                    schedule_id=excluded.schedule_id, pushed_at=CURRENT_TIMESTAMP
                 """,
-                (athlete_id, scheduled_date, workout_id, digest),
+                (athlete_id, scheduled_date, workout_id, digest, schedule_id),
             )
 
     def delete_garmin_push(self, athlete_id: str, scheduled_date: str) -> None:

@@ -141,7 +141,7 @@ def _place_label(r: dict) -> str:
 
 
 def resolve_location(query: str, timeout: float = 8.0) -> tuple[float, float, str] | None:
-    """Turn a place name ("Breda", "Breda, NL") or "lat, lon" into (lat, lon, label).
+    """Turn a place name ("Amsterdam", "Amsterdam, NL") or "lat, lon" into (lat, lon, label).
 
     Uses the free Open-Meteo geocoding API (same provider as the forecast, no API key).
     Returns None when nothing matches.

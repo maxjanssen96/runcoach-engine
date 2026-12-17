@@ -1,5 +1,7 @@
 # Garmin Connect (direct)
 
+Part of the generic watch layer: see [WATCHES.md](WATCHES.md) for how Garmin and Apple Watch fit together.
+
 RunCoach can talk to Garmin Connect directly, without Intervals.icu. The integration has two independent parts, both set up per runner under **Instellingen → Garmin Connect**.
 
 | Part | What it does | How | Official? |
@@ -7,7 +9,7 @@ RunCoach can talk to Garmin Connect directly, without Intervals.icu. The integra
 | 1. Read | Imports runs and other activities, including the original FIT file (1 Hz streams, watch laps, ground contact time), plus resting HR, steps, HRV (rMSSD), sleep, SpO2 and respiration | Garmin Connect **Personal API** with a personal API key | Yes, read-only |
 | 2. Workout push | Uploads the next 7 days of planned runs as structured workouts (warm-up, repeats, pace or HR targets) and schedules them in the Garmin calendar. The watch picks them up on its next sync. | [`python-garminconnect`](https://github.com/cyberjunky/python-garminconnect), using a one-time login | No (unofficial) |
 
-Use one part or both. Intervals.icu keeps working as before, and when it imports the same activity, cross-source duplicates are skipped.
+Use one part or both. Intervals.icu keeps working alongside, and when it imports the same activity, cross-source duplicates are skipped. When both the direct push and Intervals.icu are linked, only the direct push is used (one push connection per runner, see WATCHES.md).
 
 ## Install
 
@@ -33,15 +35,16 @@ Details:
 Garmin has no official personal API for writing workouts, so this part uses the community library `garminconnect`:
 
 1. Under *Trainingen naar je horloge*, enter your Garmin e-mail and password.
-2. If your account has two-step verification, Garmin sends a code. Enter it in the field that appears; the login stays pending for 10 minutes.
+2. If your account has two-step verification, Garmin sends a code. Enter it in the field that appears; the login stays pending for 10 minutes (in memory of the web process only).
 3. RunCoach stores **only the OAuth tokens** in `<data dir>/garmin/<athlete_id>/tokens.json` (directory mode 700, file mode 600). **The password is never stored.** The tokens refresh themselves; if they stop working, log in again.
 
 Push behaviour:
 - Runs on every plan recalculation (sync, weekly plan, changes made in the UI) and through **Nu naar horloge sturen**.
 - Only planned workouts with steps in the next 7 days are pushed. Each workout is tracked by date and content hash in the `garmin_pushes` table, so:
   - an unchanged workout is skipped;
-  - a changed workout is deleted in Garmin and uploaded again;
-  - a workout that disappeared from the plan is deleted in Garmin.
+  - a changed workout is updated in place (same Garmin workout id, so its calendar entry stays);
+  - a workout that disappeared from the plan is removed from the Garmin calendar and deleted.
+- After a push RunCoach asks Garmin to send the scheduled workouts to the watch (best effort); otherwise the watch picks them up on its next sync.
 - Workouts are named `RunCoach DD-MM <title>`. Past workouts are left alone in Garmin.
 - In shadow mode nothing is pushed and the push is logged as `skipped`.
 - Results are written to the sync log as component `watch_push`, the same component the Intervals.icu push uses. The header pill reads that log, so it shows the real state.

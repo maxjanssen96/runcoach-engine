@@ -794,15 +794,17 @@ class RunCoachHandler(BaseHTTPRequestHandler):
                 if athlete:
                     athlete.shadow_mode = not athlete.shadow_mode
                     svc.db.upsert_athlete(athlete)
-                    if not athlete.shadow_mode and svc.intervals.is_configured(athlete):
-                        try:
-                            ws = svc.db.list_planned_workouts(
-                                aid, start_date=date.today(), end_date=date.today() + timedelta(days=21)
-                            )
-                            pushed = svc.intervals.push_planned_workouts(athlete, ws)
-                            msg_txt = f"Live gezet en {pushed} workouts direct naar Intervals.icu gepusht!"
-                        except Exception as exc:
-                            msg_txt = f"Live gezet (push mislukt: {exc})"
+                    provider = svc.watch.push_provider(athlete)
+                    if not athlete.shadow_mode and provider is not None:
+                        ws = svc.db.list_planned_workouts(
+                            aid, start_date=date.today(), end_date=date.today() + timedelta(days=21)
+                        )
+                        pushed = svc.watch.push(athlete, ws)
+                        last = svc.db.last_sync_log(aid, "watch_push") or {}
+                        if last.get("status") == "error":
+                            msg_txt = f"Live gezet (push mislukt: {str(last.get('message') or '')[:160]})"
+                        else:
+                            msg_txt = f"Live gezet en {pushed} workouts naar {provider.label} gepusht!"
                     elif athlete.shadow_mode:
                         msg_txt = "Shadow-modus aangezet (horloge-push gepauzeerd)."
                 self._redirect(f"/?athlete={aid}&tab=plan&msg={quote_plus(msg_txt)}")
@@ -1234,7 +1236,7 @@ class RunCoachHandler(BaseHTTPRequestHandler):
                     return
                 if not found:
                     self._redirect(
-                        f"/?athlete={aid}&tab=settings&msg=Locatie+%27{quote_plus(place)}%27+niet+gevonden.+Probeer+bijv.+%27Breda%2C+NL%27."
+                        f"/?athlete={aid}&tab=settings&msg=Locatie+%27{quote_plus(place)}%27+niet+gevonden.+Probeer+bijv.+%27Amsterdam%2C+NL%27."
                     )
                     return
                 athlete.weather_lat, athlete.weather_lon, athlete.weather_location = found
@@ -1243,6 +1245,21 @@ class RunCoachHandler(BaseHTTPRequestHandler):
                 self._redirect(
                     f"/?athlete={aid}&tab=settings&msg=Weerlocatie+ingesteld+op+{quote_plus(found[2])}+en+schema+herberekend."
                 )
+                return
+
+            if self.path == "/actions/watch_profile":
+                from integrations.watch_providers import WATCH_PLATFORMS
+
+                athlete = svc.db.get_athlete(aid)
+                platform = (form.get("watch_platform") or [""])[0]
+                if athlete and platform in WATCH_PLATFORMS:
+                    athlete.watch_platform = platform
+                    model = (form.get("watch_model") or [""])[0].strip()[:60]
+                    athlete.watch_model = model or WATCH_PLATFORMS[platform]
+                    svc.db.upsert_athlete(athlete)
+                    self._redirect(f"/?athlete={aid}&tab=settings&msg=Horloge+opgeslagen.")
+                else:
+                    self._redirect(f"/?athlete={aid}&tab=settings&msg=Onbekend+horloge-platform.")
                 return
 
             if self.path == "/actions/garmin_key":
@@ -1303,7 +1320,11 @@ class RunCoachHandler(BaseHTTPRequestHandler):
                             return
                     elif op == "mfa":
                         svc.garmin.finish_mfa(athlete, (form.get("garmin_mfa") or [""])[0])
-                    elif op != "push_now":
+                    elif op == "push_now":
+                        if not svc.garmin.push_configured(athlete):
+                            self._redirect(f"/?athlete={aid}&tab=settings&msg=Log+eerst+in+bij+Garmin+om+trainingen+te+sturen.")
+                            return
+                    else:
                         self._send_bytes(b"Unknown op", "text/plain", 400)
                         return
                 except Exception as exc:
@@ -1320,10 +1341,16 @@ class RunCoachHandler(BaseHTTPRequestHandler):
                     return
                 svc.recalculate_plan(aid, fetch_weather=True, sync_external_calendar=False)
                 last = svc.db.last_sync_log(aid, "watch_push") or {}
+                lead = "Verstuurd." if op == "push_now" else "Garmin gekoppeld."
+                provider = svc.watch.push_provider(athlete)
                 if last.get("status") == "error":
-                    msg = f"Garmin gekoppeld, maar pushen mislukte: {str(last.get('message') or '')[:160]}"
+                    msg = f"{lead} Pushen mislukte: {str(last.get('message') or '')[:160]}"
+                elif athlete.shadow_mode:
+                    msg = f"{lead} Shadow-modus staat aan: zet Live om trainingen naar je horloge te sturen."
+                elif provider is None or provider.key != "garmin_connect":
+                    msg = f"{lead} Let op: je horloge-platform staat niet op Garmin, dus er wordt niet via Garmin Connect gepusht."
                 else:
-                    msg = f"Garmin gekoppeld. {str(last.get('message') or '')[:160]}"
+                    msg = f"{lead} {str(last.get('message') or '')[:160]}"
                 self._redirect(f"/?athlete={aid}&tab=settings&msg={quote_plus(msg)}")
                 return
 

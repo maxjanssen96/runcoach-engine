@@ -37,14 +37,14 @@ def _group_activities_by_date(
     return grouped
 
 
-def _watch_sync_pill(service: RunCoachService, athlete, intervals_ok: bool) -> str:
-    """Truthful watch-sync status: workouts reach the watch via a direct Garmin Connect login or via Intervals.icu."""
+def _watch_sync_pill(service: RunCoachService, athlete) -> str:
+    """Truthful watch-sync status, derived from the athlete's push connection (integrations/watch_providers.py)."""
     settings_href = f"/?athlete={esc(athlete.athlete_id)}&tab=settings"
-    garmin_push = service.garmin.push_configured(athlete)
-    if not intervals_ok and not garmin_push:
+    provider = service.watch.push_provider(athlete)
+    if provider is None:
         return (
             f"<a class='pill pill-neutral' href='{settings_href}' "
-            "title='Koppel Garmin Connect (of Intervals.icu) in Instellingen om trainingen naar je horloge te sturen'>"
+            "title='Koppel je horloge in Instellingen om trainingen naar je horloge te sturen'>"
             "Horloge niet gekoppeld</a>"
         )
     if athlete.shadow_mode:
@@ -61,9 +61,8 @@ def _watch_sync_pill(service: RunCoachService, athlete, intervals_ok: bool) -> s
             f"<a class='pill pill-red' href='{settings_href}' title='{esc(when)} UTC: {esc(str(last.get('message') or '')[:200])}'>"
             "Watch-sync fout</a>"
         )
-    target = "Garmin Connect" if garmin_push else "Intervals.icu"
     return (
-        f"<span class='pill pill-green' title='Laatste push naar {target}: {esc(when)} UTC. "
+        f"<span class='pill pill-green' title='Laatste push via {esc(provider.label)}: {esc(when)} UTC. "
         "Je horloge haalt de trainingen op bij de volgende sync.'>Watch-sync actief</span>"
     )
 
@@ -247,14 +246,15 @@ def render_dashboard(
     )
     existing_overrides = service.db.list_day_overrides(athlete.athlete_id, week_start, plan_end)
     intervals_ok = service.intervals.is_configured(athlete)
-    watch_pill_html = _watch_sync_pill(service, athlete, intervals_ok)
+    watch_pill_html = _watch_sync_pill(service, athlete)
+    can_push = service.watch.push_provider(athlete) is not None
     # Shadow/Live only means something once workouts can actually be pushed to a watch
     shadow_form_html = (
         "<form method='post' action='/actions/toggle_shadow' style='margin:0'>"
         f"<input type='hidden' name='athlete_id' value='{esc(athlete.athlete_id)}'>"
         f"<button class='btn btn-subtle btn-sm' type='submit'>{'Zet Live' if athlete.shadow_mode else 'Zet Shadow'}</button>"
         "</form>"
-        if intervals_ok
+        if can_push
         else ""
     )
 

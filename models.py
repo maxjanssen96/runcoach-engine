@@ -317,7 +317,7 @@ class Athlete:
     garmin_api_key: str = ""  # Garmin Connect Personal API key (read-only, official)
     weather_lat: float = 52.0907
     weather_lon: float = 5.1214
-    weather_location: str = ""  # Human-readable place name for the weather coordinates (e.g. "Breda, Noord-Brabant")
+    weather_location: str = ""  # Human-readable place name for the weather coordinates (e.g. "Amsterdam, Noord-Holland")
     preferences: Preferences = field(default_factory=Preferences)
     twin_profile: dict[str, Any] = field(default_factory=dict)
     last_optimization: dict[str, Any] = field(default_factory=dict)

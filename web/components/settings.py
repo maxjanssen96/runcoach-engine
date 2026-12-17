@@ -64,6 +64,79 @@ def render_settings_view(
             <button class="btn btn-primary btn-sm" type="submit" style="margin-top:10px">Inloggen bij Garmin</button>
           </form>"""
 
+    # --- Watch profile + platform-specific connection card (generic: integrations/watch_providers.py) ---
+    from integrations.watch_providers import WATCH_PLATFORMS
+
+    push_provider = service.watch.push_provider(athlete)
+    readers = ", ".join(p.label for p in service.watch.readers(athlete)) or "geen"
+    platform_opts = "".join(
+        f'<option value="{k}"{" selected" if athlete.watch_platform == k else ""}>{esc(v)}</option>'
+        for k, v in WATCH_PLATFORMS.items()
+    )
+    watch_card_html = f"""
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Horloge</h2>
+              <p class="card-sub">RunCoach ondersteunt Garmin en Apple Watch. Kies je horloge; daaronder staat hoe je het koppelt.</p>
+            </div>
+            <span class="pill {'pill-green' if push_provider else 'pill-neutral'}">{esc(push_provider.label) if push_provider else 'Niet gekoppeld'}</span>
+          </div>
+          <form method="post" action="/actions/watch_profile">
+            <input type="hidden" name="athlete_id" value="{aid}">
+            <div class="grid-2" style="gap:10px">
+              <div><label class="fld">Platform</label><select name="watch_platform">{platform_opts}</select></div>
+              <div><label class="fld">Model</label><input type="text" name="watch_model" value="{esc(athlete.watch_model)}" maxlength="60" placeholder="Bijv. Forerunner 265 of Series 9"></div>
+            </div>
+            <button class="btn btn-primary btn-sm" type="submit" style="margin-top:12px">Opslaan</button>
+          </form>
+          <p class="muted" style="font-size:12.5px;margin:10px 0 0">Data ophalen via: <strong>{esc(readers)}</strong> · Trainingen naar horloge via: <strong>{esc(push_provider.label) if push_provider else 'nog niets'}</strong></p>
+        </div>"""
+    if athlete.watch_platform == "apple_watch":
+        platform_card_html = """
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Apple Watch</h2>
+              <p class="card-sub">Apple heeft geen web-API; de koppeling loopt via Intervals.icu en een iPhone-app.</p>
+            </div>
+          </div>
+          <ol class="muted" style="font-size:12.5px;margin:0;padding-left:18px;line-height:1.6">
+            <li>Vul links je Intervals.icu Athlete ID en API key in.</li>
+            <li>Installeer op je iPhone <strong>Intervals Companion</strong> (of HealthFit) en koppel Intervals.icu: je runs, HRV en slaap gaan dan naar RunCoach.</li>
+            <li>Geplande workouts van RunCoach verschijnen in Intervals.icu; de app zet ze via Apple WorkoutKit op je Apple Watch (app Workout → Aangepast).</li>
+          </ol>
+        </div>"""
+    elif athlete.watch_platform == "garmin":
+        platform_card_html = f"""        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Garmin Connect</h2>
+              <p class="card-sub">Direct koppelen, zonder Intervals.icu. Twee losse delen: gegevens ophalen (officiële Garmin API) en trainingen naar je horloge sturen.</p>
+            </div>
+            <span class="pill {'pill-green' if garmin_read and garmin_push else ('pill-amber' if garmin_read or garmin_push else 'pill-neutral')}">{'Gekoppeld' if garmin_read and garmin_push else ('Deels' if garmin_read or garmin_push else 'Niet gekoppeld')}</span>
+          </div>
+
+          <h3 style="font-size:13.5px;margin:4px 0 6px">1. Gegevens ophalen <span class="muted" style="font-weight:400">· runs, hartslag, HRV, slaap</span></h3>
+          <p class="muted" style="font-size:12.5px;margin:0 0 8px">Maak een <em>Personal API key</em> aan op <a href="https://connect.garmin.com/app/settings/personalApiToken" target="_blank" rel="noopener">Garmin Connect → Instellingen → Personal API key</a> (alleen-lezen; kies een vervaldatum) en plak hem hier.
+          {('<br>Status: <strong>' + esc(garmin_read_status) + '</strong>') if garmin_read_status else ''}</p>
+          <form method="post" action="/actions/garmin_key" autocomplete="off">
+            <input type="hidden" name="athlete_id" value="{aid}">
+            <input type="password" name="garmin_api_key" value="" placeholder="{'•••••••• (opgeslagen; plak een nieuwe om te vervangen)' if garmin_read else 'Personal API key'}" autocomplete="new-password">
+            <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+              <button class="btn btn-primary btn-sm" type="submit" name="op" value="save">Opslaan &amp; testen</button>
+              {'<button class="btn btn-subtle btn-sm" type="submit" name="op" value="remove" formnovalidate>Ontkoppelen</button>' if garmin_read else ''}
+            </div>
+          </form>
+
+          <h3 style="font-size:13.5px;margin:18px 0 6px">2. Trainingen naar je horloge</h3>
+          <p class="muted" style="font-size:12.5px;margin:0 0 8px">Gestructureerde workouts (warming-up, intervallen, tempo-doelen) komen in je Garmin-agenda en op je horloge na de volgende sync. Garmin heeft hier geen officiële API voor; RunCoach logt eenmalig in met je Garmin-account en bewaart alleen de inlogsleutel, <strong>nooit je wachtwoord</strong>. Werkt het later niet meer, log dan opnieuw in.</p>
+          {garmin_push_html}
+        </div>
+"""
+    else:
+        platform_card_html = ""
+
     admin_cards = ""
     if is_admin:
         latest_audit = load_latest_audit()
@@ -130,8 +203,8 @@ def render_settings_view(
       <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">Horloge &amp; Intervals.icu</h2>
-            <p class="card-sub">100% gratis 2-weg sync. Gebruik <strong>Intervals Companion</strong> (iOS) voor Apple Watch of koppel Garmin Connect in Intervals.icu.</p>
+            <h2 class="card-title">Intervals.icu</h2>
+            <p class="card-sub">Gratis 2-weg sync voor Garmin én Apple Watch. Apple Watch: via <strong>Intervals Companion</strong> (iOS). Garmin: koppel Garmin Connect in Intervals.icu, of gebruik de directe Garmin-koppeling hiernaast.</p>
           </div>
           <span class="pill {'pill-green' if intervals_ok else 'pill-amber'}">{'Gekoppeld' if intervals_ok else 'Niet gekoppeld'}</span>
         </div>
@@ -162,6 +235,8 @@ def render_settings_view(
       </div>
 
       <div style="display:flex;flex-direction:column;gap:20px">
+{watch_card_html}
+{platform_card_html}
         <div class="card" style="margin-bottom:0">
           <div class="card-head">
             <div>
@@ -174,35 +249,9 @@ def render_settings_view(
           <form method="post" action="/actions/weather_location">
             <input type="hidden" name="athlete_id" value="{aid}">
             <label class="fld">Woonplaats of coördinaten</label>
-            <input type="text" name="weather_place" value="" placeholder="Bijv. Breda, of Breda, NL, of 51.59, 4.78" required>
+            <input type="text" name="weather_place" value="" placeholder="Bijv. Amsterdam, of Amsterdam, NL, of 52.37, 4.90" required>
             <button class="btn btn-primary btn-sm" type="submit" style="margin-top:12px">Locatie opslaan</button>
           </form>
-        </div>
-
-        <div class="card" style="margin-bottom:0">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Garmin Connect</h2>
-              <p class="card-sub">Direct koppelen, zonder Intervals.icu. Twee losse delen: gegevens ophalen (officiële Garmin API) en trainingen naar je horloge sturen.</p>
-            </div>
-            <span class="pill {'pill-green' if garmin_read and garmin_push else ('pill-amber' if garmin_read or garmin_push else 'pill-neutral')}">{'Gekoppeld' if garmin_read and garmin_push else ('Deels' if garmin_read or garmin_push else 'Niet gekoppeld')}</span>
-          </div>
-
-          <h3 style="font-size:13.5px;margin:4px 0 6px">1. Gegevens ophalen <span class="muted" style="font-weight:400">· runs, hartslag, HRV, slaap</span></h3>
-          <p class="muted" style="font-size:12.5px;margin:0 0 8px">Maak een <em>Personal API key</em> aan op <a href="https://connect.garmin.com/app/settings/personalApiToken" target="_blank" rel="noopener">Garmin Connect → Instellingen → Personal API key</a> (alleen-lezen; kies een vervaldatum) en plak hem hier.
-          {('<br>Status: <strong>' + esc(garmin_read_status) + '</strong>') if garmin_read_status else ''}</p>
-          <form method="post" action="/actions/garmin_key" autocomplete="off">
-            <input type="hidden" name="athlete_id" value="{aid}">
-            <input type="password" name="garmin_api_key" value="" placeholder="{'•••••••• (opgeslagen; plak een nieuwe om te vervangen)' if garmin_read else 'Personal API key'}" autocomplete="new-password">
-            <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-              <button class="btn btn-primary btn-sm" type="submit" name="op" value="save">Opslaan &amp; testen</button>
-              {'<button class="btn btn-subtle btn-sm" type="submit" name="op" value="remove" formnovalidate>Ontkoppelen</button>' if garmin_read else ''}
-            </div>
-          </form>
-
-          <h3 style="font-size:13.5px;margin:18px 0 6px">2. Trainingen naar je horloge</h3>
-          <p class="muted" style="font-size:12.5px;margin:0 0 8px">Gestructureerde workouts (warming-up, intervallen, tempo-doelen) komen in je Garmin-agenda en op je horloge na de volgende sync. Garmin heeft hier geen officiële API voor; RunCoach logt eenmalig in met je Garmin-account en bewaart alleen de inlogsleutel, <strong>nooit je wachtwoord</strong>. Werkt het later niet meer, log dan opnieuw in.</p>
-          {garmin_push_html}
         </div>
 
         <div class="card" style="margin-bottom:0">
