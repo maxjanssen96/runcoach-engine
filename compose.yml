@@ -1,0 +1,15 @@
+# Copy .env.example to .env, fill it in, then: docker compose up -d --build
+services:
+  runcoach:
+    build: .
+    image: runcoach:local
+    container_name: runcoach
+    restart: unless-stopped
+    ports:
+      - "${RUNCOACH_PORT:-8080}:8080"
+    env_file: .env
+    volumes:
+      - runcoach_data:/data
+
+volumes:
+  runcoach_data:
