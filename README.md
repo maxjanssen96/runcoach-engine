@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="web/static/icon-192.png" width="128" height="128" alt="RunCoach logo">
+</p>
+
 # RunCoach — Adaptive Running Coach (Engine + Backend + Web UI)
 
 Self-hosted adaptive running coach in pure Python (`requests` is the only external pip dependency; Web Push uses OpenSSL CLI). All personal credentials, databases, and private deployment details are excluded — two mock demo athletes (`runner_a` admin & `runner_b`) are seeded automatically on first start.
