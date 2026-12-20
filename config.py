@@ -130,7 +130,7 @@ def get_settings() -> Settings:
         sync_interval_minutes=int(os.environ.get("RUNCOACH_SYNC_MINUTES", "30")),
         agy_enabled=os.environ.get("RUNCOACH_AGY_ENABLED", "1").strip() not in ("0", "false", "no"),
         agy_bin=os.environ.get("RUNCOACH_AGY_BIN", str(Path.home() / ".local" / "bin" / "agy")),
-        agy_model=os.environ.get("RUNCOACH_AGY_MODEL", "gemini-4-neon-medium"),
+        agy_model=os.environ.get("RUNCOACH_AGY_MODEL", "gemini-4-neon-low"),
         agy_timeout_sec=int(os.environ.get("RUNCOACH_AGY_TIMEOUT", "180")),
         telegram_bot_tokens=per_athlete_tokens,
         coach_provider=os.environ.get("RUNCOACH_COACH_PROVIDER", "agy").strip().lower() or "agy",

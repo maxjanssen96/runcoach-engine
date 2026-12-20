@@ -385,7 +385,7 @@ class Database:
                     goal=Goal(goal_type="general_fitness"),
                 ),
             )
-            self.upsert_athlete(_with_default_location(runner_b))
+            self.upsert_athlete(_with_default_location(evi))
 
         if not self.get_athlete("runner_a"):
             runner_a = Athlete(
@@ -412,7 +412,7 @@ class Database:
                     goal=Goal(goal_type="general_fitness"),
                 ),
             )
-            self.upsert_athlete(_with_default_location(runner_a))
+            self.upsert_athlete(_with_default_location(max_athlete))
 
         self.seed_default_users()
 

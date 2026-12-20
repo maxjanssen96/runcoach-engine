@@ -50,14 +50,23 @@ def determine_training_phase(
     athlete: Athlete,
     target_date: date,
     activities: list[Activity] | None = None,
+    snap: FitnessSnapshot | None = None,
 ) -> tuple[str, float]:
     """Determine macro training phase and volume multiplier for a given date.
 
     Implements:
     - Bosquet et al. (2007, MSSE) 2-week exponential taper (72% in Wk -2 -> 44% pre-race in Wk -1).
-    - Adaptive Deload Gating: only triggers periodic deloads when the athlete actually accumulated
-      consistent training load over the prior 21 days (skips redundant deloads right after breaks),
-      with gentler -15% reduction for low-frequency (<=3x/wk) runners to prevent de-conditioning.
+    - Literature-grounded Adaptive Deload Gating (Mujika & Padilla 2000; Bell et al. 2023;
+      Holloszy & Coyle 1984): only triggers periodic 4th-week deloads when the athlete actually
+      accumulated continuous, substantive training load over the prior 3 weeks:
+        1. Only substantive runs (>= 18 min) count toward the session minimum (micro shakeouts <18m
+           do not drive cumulative fatigue).
+        2. No internal layoff/detraining gap > 10 days between substantive runs inside the 21-day
+           build block (an involuntary 11+ day break already dissipated cumulative fatigue).
+        3. When a current FitnessSnapshot is available for the imminent deload week, skip redundant
+           deloads if the athlete is objectively fresh and underloaded (green risk band,
+           CV & Mech ACWR < 0.80, and TSB > +1.0).
+      Uses gentler -15% reduction for low-frequency (<=3x/wk) runners to prevent detraining.
     """
     prefs = athlete.preferences
     goal = prefs.goal
@@ -68,17 +77,34 @@ def determine_training_phase(
             return True
         d_lo = target_date - timedelta(days=24)
         d_hi = target_date - timedelta(days=3)
-        recent_runs = [
+        substantive_runs = [
             a
             for a in activities
             if d_lo <= a.run_date <= d_hi
             and a.sport_type.lower() in ("run", "trailrun", "virtualrun", "treadmill")
+            and (a.moving_time_sec or 0) >= 18 * 60
         ]
         min_needed = max(3, int(round(prefs.runs_per_week * 1.8)))
-        if len(recent_runs) < min_needed:
+        if len(substantive_runs) < min_needed:
             return False
-        latest_r = max(a.run_date for a in recent_runs)
-        return (target_date - latest_r).days <= 10
+        run_dates = sorted({a.run_date for a in substantive_runs})
+        if (target_date - run_dates[-1]).days > 10:
+            return False
+        # An internal layoff > 10 days already served as an involuntary recovery/detraining block
+        if len(run_dates) >= 2:
+            max_gap = max((run_dates[i + 1] - run_dates[i]).days for i in range(len(run_dates) - 1))
+            if max_gap > 10:
+                return False
+        # Physiological fatigue gate for imminent deload weeks: skip when clearly fresh & underloaded
+        if snap is not None and 0 <= (target_date - snap.snapshot_date).days <= 10:
+            if (
+                snap.risk_band == "green"
+                and snap.acwr < 0.80
+                and snap.mech_acwr < 0.80
+                and snap.tsb > 1.0
+            ):
+                return False
+        return True
 
     if goal.race_date:
         days_to_race = (goal.race_date - target_date).days
@@ -435,20 +461,29 @@ def generate_adaptive_plan(
     week_target_mins: list[float] = []
     week_target_runs: list[int] = []
 
-    recent_had_match = any(
-        get_match_minutes_for_date(prefs, as_of - timedelta(days=k)) >= 60
+    recent_match_days_ago = [
+        k
         for k in range(1, 15)
-    )
+        if get_match_minutes_for_date(prefs, as_of - timedelta(days=k)) >= 60
+    ]
+    recent_had_match = bool(recent_match_days_ago)
+    days_since_last_match = min(recent_match_days_ago) if recent_match_days_ago else 999
     matches_past_21d = sum(
         1 for k in range(1, 22) if get_match_minutes_for_date(prefs, as_of - timedelta(days=k)) >= 60
     )
-    actual_recent_run_wk = max(snap.weekly_minutes_7d, snap.prev_weekly_minutes_7d)
+    # Anchor break-transition cap against both recent actual week and proven match-discounted
+    # 28d chronic capacity (Gabbett 2016) so a single partial/1-run week never collapses break volume.
+    actual_recent_run_wk = max(
+        snap.weekly_minutes_7d,
+        snap.prev_weekly_minutes_7d,
+        (getattr(snap, "chronic_weekly_min_28d", 0.0) or 0.0) * 0.86,
+    )
     build_step = 0
     resumed_match_step = 0
 
     for wi, wdays in enumerate(weeks):
         race_in_week = bool(prefs.goal.race_date and prefs.goal.race_date in wdays)
-        phase, phase_mult = determine_training_phase(athlete, wdays[3], activities=activities)
+        phase, phase_mult = determine_training_phase(athlete, wdays[3], activities=activities, snap=snap)
         week_phases.append((phase, phase_mult))
 
         tgt_runs = prefs.runs_per_week
@@ -521,8 +556,10 @@ def generate_adaptive_plan(
         elif week_match_min >= 40:
             w_min = round(w_min * 0.94, 1)
         elif recent_had_match and actual_recent_run_wk >= 35.0 and phase in ("base", "build", "peak"):
-            # Smooth transition INTO Winterstop/Zomerstop: avoid an abrupt +25% running jump in week 1 of break
-            cap_break_jump = actual_recent_run_wk * (1.13 + 0.08 * wi) + 6.0 * (wi + 1)
+            # Smooth transition INTO Winterstop/Zomerstop: avoid an abrupt +25% running jump in week 1 of break.
+            # If the prior week was already match-free (last match >= 8d ago), advance transition step by 1.
+            transition_step = wi + (1 if days_since_last_match >= 8 else 0)
+            cap_break_jump = actual_recent_run_wk * (1.13 + 0.08 * transition_step) + 6.0 * (transition_step + 1)
             w_min = round(min(w_min, cap_break_jump), 1)
 
         # Winterstop / Zomerstop micro-periodization: gentle endurance boost mid-break, fresh transition week before return
