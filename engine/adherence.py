@@ -154,7 +154,8 @@ def compute_workout_adherence(
         if athlete is not None and activity.avg_hr:
             from engine.calibration import compute_hr_zones, is_cadence_locked_hr
 
-            if is_cadence_locked_hr(activity, athlete) and not hr_zone_pct:
+            if is_cadence_locked_hr(activity, athlete):
+                hr_zone_pct = {}
                 zone_note = (
                     "Let op: je polshartslag lijkt op je pasfrequentie te zijn gelockt (cadans-lock) — "
                     "we filteren deze hartslag automatisch uit je conditie- en VDOT-berekening."

@@ -8,6 +8,7 @@ Loads environment variables from (in order of precedence):
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,21 @@ ENV_CANDIDATES = [
     Path.home() / ".config" / "runcoach" / "env",
     BASE_DIR / "config" / "env",
 ]
+
+
+def configure_logging(level: str | None = None) -> None:
+    """Configure structured standard-library logging for RunCoach processes."""
+    lvl_name = (level or os.environ.get("RUNCOACH_LOG_LEVEL") or "INFO").strip().upper()
+    lvl = getattr(logging, lvl_name, logging.INFO)
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(
+            level=lvl,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    else:
+        root.setLevel(lvl)
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -48,6 +64,24 @@ def load_env() -> dict[str, str]:
     return merged
 
 
+def _parse_quick_users(raw: str) -> tuple[tuple[str, str], ...]:
+    items: list[tuple[str, str]] = []
+    for chunk in raw.split(","):
+        part = chunk.strip()
+        if not part:
+            continue
+        if ":" in part:
+            uname, label = part.split(":", 1)
+            uname = uname.strip().lower()
+            label = label.strip() or uname.capitalize()
+        else:
+            uname = part.lower()
+            label = part.capitalize()
+        if uname:
+            items.append((uname, label))
+    return tuple(items)
+
+
 @dataclass(frozen=True)
 class Settings:
     db_path: Path
@@ -74,6 +108,10 @@ class Settings:
     claude_model: str = "claude-sonnet-5-5"
     claude_max_tokens: int = 4096
     claude_timeout_sec: int = 120
+    vapid_subject: str = "mailto:runcoach@example.com"
+    default_athlete: str = "runner_b"
+    login_quick_users: tuple[tuple[str, str], ...] = ()
+    tg_notify_bin: str = ""
 
     def token_for_athlete(self, athlete_id: str) -> str:
         """Return the athlete-specific Telegram bot token if configured, else default token."""
@@ -107,28 +145,28 @@ def get_settings() -> Settings:
     prefix = "RUNCOACH_TELEGRAM_BOT_TOKEN_"
     for env_k, env_v in os.environ.items():
         if env_k.startswith(prefix) and env_v.strip():
-            aid_key = env_k[len(prefix):].strip().lower()
+            aid_key = env_k[len(prefix) :].strip().lower()
             if aid_key:
                 per_athlete_tokens[aid_key] = env_v.strip()
+    quick_users = _parse_quick_users(os.environ.get("RUNCOACH_LOGIN_QUICK_USERS", ""))
     return Settings(
         db_path=Path(os.environ.get("RUNCOACH_DB_PATH", str(DEFAULT_DB_PATH))),
         timezone=os.environ.get("RUNCOACH_TZ", "Europe/Amsterdam"),
         web_host=os.environ.get("RUNCOACH_WEB_HOST", "0.0.0.0"),
         web_port=int(os.environ.get("RUNCOACH_WEB_PORT", "8765")),
         public_base_url=os.environ.get(
-            "RUNCOACH_PUBLIC_BASE_URL", "https://runcoach.example.com"
+            "RUNCOACH_PUBLIC_BASE_URL", "http://127.0.0.1:8765"
         ).rstrip("/"),
         default_lat=float(os.environ.get("RUNCOACH_WEATHER_LAT", "52.0907")),
         default_lon=float(os.environ.get("RUNCOACH_WEATHER_LON", "5.1214")),
-        default_location_name=os.environ.get(
-            "RUNCOACH_WEATHER_LOCATION", "Utrecht"
-        ),
+        default_location_name=os.environ.get("RUNCOACH_WEATHER_LOCATION", "Utrecht"),
         strava_client_id=os.environ.get("STRAVA_CLIENT_ID", "").strip(),
         strava_client_secret=os.environ.get("STRAVA_CLIENT_SECRET", "").strip(),
         telegram_bot_token=os.environ.get("RUNCOACH_TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_allowed_chat_ids=allowed,
         sync_interval_minutes=int(os.environ.get("RUNCOACH_SYNC_MINUTES", "30")),
-        agy_enabled=os.environ.get("RUNCOACH_AGY_ENABLED", "1").strip() not in ("0", "false", "no"),
+        agy_enabled=os.environ.get("RUNCOACH_AGY_ENABLED", "1").strip()
+        not in ("0", "false", "no"),
         agy_bin=os.environ.get("RUNCOACH_AGY_BIN", str(Path.home() / ".local" / "bin" / "agy")),
         agy_model=os.environ.get("RUNCOACH_AGY_MODEL", "gemini-4-neon-low"),
         agy_timeout_sec=int(os.environ.get("RUNCOACH_AGY_TIMEOUT", "180")),
@@ -137,7 +175,16 @@ def get_settings() -> Settings:
         anthropic_api_key=(
             os.environ.get("RUNCOACH_ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
         ).strip(),
-        claude_model=os.environ.get("RUNCOACH_CLAUDE_MODEL", "claude-sonnet-5-5").strip() or "claude-sonnet-5-5",
+        claude_model=os.environ.get("RUNCOACH_CLAUDE_MODEL", "claude-sonnet-5-5").strip()
+        or "claude-sonnet-5-5",
         claude_max_tokens=int(os.environ.get("RUNCOACH_CLAUDE_MAX_TOKENS", "4096")),
         claude_timeout_sec=int(os.environ.get("RUNCOACH_CLAUDE_TIMEOUT", "120")),
+        vapid_subject=os.environ.get("RUNCOACH_VAPID_SUBJECT", "mailto:runcoach@example.com").strip()
+        or "mailto:runcoach@example.com",
+        default_athlete=os.environ.get("RUNCOACH_DEFAULT_ATHLETE", "runner_b").strip().lower()
+        or "runner_b",
+        login_quick_users=quick_users,
+        tg_notify_bin=os.environ.get(
+            "RUNCOACH_TG_NOTIFY_BIN", str(Path.home() / ".local" / "bin" / "tg-notify")
+        ).strip(),
     )

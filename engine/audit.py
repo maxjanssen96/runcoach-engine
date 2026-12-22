@@ -21,7 +21,7 @@ from service import RunCoachService
 
 
 AUDITS_DIR = DATA_DIR / "audits"
-TG_NOTIFY_BIN = Path("tg-notify")
+TG_NOTIFY_BIN = Path.home() / ".local" / "bin" / "tg-notify"
 
 
 @dataclass
@@ -48,6 +48,7 @@ def run_sanity_checks(
         return w.intensity_bucket in ("hard", "assessment") or w.workout_type in (
             "SUB_THRESHOLD_CRUISE",
             "PROGRESSION_RUN",
+            "LONG_RUN_STEADY",
         )
 
     # 1. Hard-session 48h spacing check
@@ -55,7 +56,7 @@ def run_sanity_checks(
         w.scheduled_date
         for w in workouts
         if _is_quality(w)
-        or (w.workout_type == "LONG_RUN" and w.total_duration_sec >= 65 * 60)
+        or (w.workout_type in ("LONG_RUN", "LONG_RUN_STEADY") and w.total_duration_sec >= 65 * 60)
     ]
     for i in range(1, len(hard_dates)):
         gap = (hard_dates[i] - hard_dates[i - 1]).days
@@ -114,16 +115,25 @@ def run_sanity_checks(
                 )
             )
 
-    # 5. 80/20 intensity balance
-    hard_count = sum(1 for w in workouts if _is_quality(w))
-    if len(workouts) >= 4 and (hard_count / len(workouts)) > 0.40:
-        findings.append(
-            AuditFinding(
-                "warning",
-                "INTENSITY_BALANCE",
-                f"Relatief veel intensiteit ({hard_count}/{len(workouts)} sessies hard/assessment).",
-            )
+    # 5. True Time-in-Zone 80/20 intensity balance (Seiler 2010: actual non-easy work time <= 24%, not session count!)
+    from engine.optimizer import EASY_TIME_FRACTION
+
+    non_race_ws = [w for w in workouts if w.workout_type != "RACE"]
+    tot_train_sec = sum(w.total_duration_sec for w in non_race_ws)
+    if len(non_race_ws) >= 3 and tot_train_sec > 0:
+        non_easy_sec = sum(
+            w.total_duration_sec * (1.0 - EASY_TIME_FRACTION.get(w.workout_type, 1.0 if w.intensity_bucket == "easy" else 0.65))
+            for w in non_race_ws
         )
+        non_easy_pct = (non_easy_sec / tot_train_sec) * 100.0
+        if non_easy_pct > 24.0:
+            findings.append(
+                AuditFinding(
+                    "warning",
+                    "INTENSITY_BALANCE",
+                    f"Relatief veel intensieve werktijd boven Z2 ({non_easy_pct:.0f}% van geplande looptijd; richtlijn ≤24%).",
+                )
+            )
 
     # 6. High injury-risk protection
     if snap.risk_band in ("orange", "red"):
@@ -193,7 +203,7 @@ def run_sanity_checks(
 
 def _run_ai_review(service: RunCoachService, report_summary: str) -> str:
     """Ask Claude (if configured) or Antigravity (agy) to critically review the weekly plans."""
-    from bot.claude_coach import ClaudeCoach, is_configured as claude_configured
+    from coach.claude import ClaudeCoach, is_configured as claude_configured
 
     agy_path = Path(service.settings.agy_bin)
     use_claude = claude_configured(service.settings)
@@ -202,7 +212,7 @@ def _run_ai_review(service: RunCoachService, report_summary: str) -> str:
 
     prompt = (
         "[Wekelijkse RunCoach Algoritme-Audit — alleen voor admin]\n"
-        "Je bewaakt zelf de kwaliteit van het RunCoach hardloopalgoritme op /path/to/runcoach.\n"
+        f"Je bewaakt zelf de kwaliteit van het RunCoach hardloopalgoritme op {BASE_DIR}.\n"
         "Bekijk het onderstaande weekoverzicht van de deterministische checks, recente runs en komende 14 dagen.\n"
         "Geef in max 8 korte bulletpoints in het Nederlands:\n"
         "1. Oordeel: zijn de geplande runs fysiologisch logisch en passend bij het niveau/doel?\n"

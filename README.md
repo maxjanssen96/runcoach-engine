@@ -4,7 +4,7 @@
 
 # RunCoach — Adaptive Running Coach (Engine + Backend + Web UI)
 
-Self-hosted adaptive running coach in pure Python (`requests` is the only external pip dependency; Web Push uses OpenSSL CLI). All personal credentials, databases, and private deployment details are excluded — two mock demo athletes (`runner_a` admin & `runner_b`) are seeded automatically on first start.
+Self-hosted adaptive running coach in Python (`requests`, `flask`, `waitress`; Web Push uses OpenSSL CLI). All personal credentials, databases, and private deployment details are excluded — two mock demo athletes (`runner_a` admin & `runner_b`) are seeded automatically on first start when the database is empty.
 
 ## Quick Start
 
@@ -35,6 +35,8 @@ Set `RUNCOACH_COACH_PROVIDER=claude` and `ANTHROPIC_API_KEY` to use Claude (tool
 
 ## Architecture Overview
 
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full layer diagram, module responsibilities, and Phase 1 + 2 refactoring map (and [CLAUDE.md](CLAUDE.md) for agent/contributor quick reference).
+
 ### Core Training Engine (`engine/` & `models.py`)
 - `models.py` — Dataclasses for `Athlete`, `Preferences`, `Activity`, `PlannedWorkout`, `WorkoutStep`, `FitnessSnapshot`, `WellnessDay`, `DayOverride`, `ExternalSportConfig`.
 - `engine/calibration.py` — Jack Daniels VDOT & pace zones (`0.66–0.72` VDOT easy band), Karvonen HR zones, idempotent Huber-weighted stream-first VDOT calibration, HR-vs-pace regression, Riegel durability race predictions.
@@ -50,12 +52,22 @@ Set `RUNCOACH_COACH_PROVIDER=claude` and `ANTHROPIC_API_KEY` to use Claude (tool
 - `engine/adherence.py` — Planned-vs-actual workout adherence scoring (duration, distance, step-by-step sub-pace execution & 5-zone HR discipline).
 - `engine/audit.py` — Automated physiological safety & consistency checks.
 
-### Backend, CLI & Integrations
-- `config.py`, `db.py`, `service.py`, `cli.py` — Configuration loader, SQLite (WAL) persistence, orchestration service (`recalculate_plan`, week-lock policy, sync, joint-run alignment), and full CLI (`web`, `bot`, `sync`, `plan`, `weekly-plan`, `briefing`, `daily-briefing`, `audit`, `simulate`, `set-password`).
+### Backend, CLI, AI Coach & Integrations
+- `config.py`, `models.py`, `service.py`, `cli.py` — Environment-driven configuration loader, domain models, orchestration service (`recalculate_plan`, week-lock policy, sync, joint-run alignment), and CLI (`web`, `bot`, `sync`, `plan`, `weekly-plan`, `briefing`, `daily-briefing`, `audit`, `simulate`, `set-password`).
+- `db/` — Modular SQLite (WAL) persistence package with versioned migrations (`schema.py`, `base.py`, `athletes.py`, `activities.py`, `workouts.py`, `auth.py`, `notifications.py`).
+- `coach/` — Transport-agnostic AI running coach service (`service.py`, `guard.py`, `claude.py`, `nl_parser.py`) shared by both the Web UI and Telegram bot.
 - `integrations/intervals_icu.py` — Intervals.icu bi-directional sync: pulls activities, 1 Hz streams (`time, distance, fixed_altitude, velocity_smooth, heartrate, cadence, stance_time, vertical_oscillation, step_length`), FIT laps (`/intervals`), optical cadence-lock filter, wellness (HRV/RHR/sleep), and pushes structured pace-targeted workouts to Garmin & Apple Watch.
 - `integrations/watch_providers.py` — Generic watch layer (Garmin & Apple Watch): every linked connection is read, exactly one push connection per runner. See `docs/WATCHES.md`.
 - `integrations/garmin.py` — Direct Garmin Connect: official Personal API read (activities + FIT streams, HRV, sleep, resting HR) and structured-workout push to the Garmin calendar. See `docs/GARMIN.md`.
 - `integrations/weather.py` — Open-Meteo 16-day forecast + Ely et al. (2007) / Dew-Point heat pace adjustment (`heat_pace_factor`).
-- `integrations/calendar_ics.py`, `integrations/garmin_export.py`, `integrations/strava.py`, `integrations/strava_archive.py`, `integrations/web_push.py` — Outbound/inbound iOS Calendar ICS, Garmin JSON/ZWO export, Strava OAuth & ZIP archive import, zero-dependency VAPID Web Push.
-- `web/server.py`, `web/ui.py`, `web/components/*`, `web/static/*` — Authenticated mobile-first PWA dashboard, interactive fitness chart, 2-week calendar, workout detail sheets, and Service Worker.
-- `bot/telegram_coach.py`, `bot/nl_parser.py` — Optional Telegram coach bot with deterministic Dutch natural-language parser.
+- `integrations/calendar_ics.py`, `integrations/garmin_export.py`, `integrations/strava.py`, `integrations/strava_archive.py`, `integrations/web_push.py` — Outbound/inbound iOS Calendar ICS, Garmin JSON/ZWO export, Strava OAuth & ZIP archive import, VAPID Web Push.
+- `web/` — Flask Blueprints (`app.py`, `state.py`, `routes/auth.py`, `routes/views.py`, `routes/plan.py`, `routes/integrations.py`, `routes/api.py`), Waitress WSGI server (`server.py`), Jinja2 templates (`templates/`), dashboard components (`components/`), and PWA static assets (`static/`).
+- `bot/telegram_coach.py` — Optional Telegram bot transport layer (polling, inline keyboards, notifications) delegating coaching intelligence to `coach/`.
+- `tests/`, `pyproject.toml`, `.github/workflows/ci.yml` — Modular `pytest` test suite and GitHub Actions CI (`ruff` + `pytest`).
+
+## Testing
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/pytest -v
+```

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import date
+from datetime import date, datetime
 
 import requests
 
@@ -17,6 +17,74 @@ logger = logging.getLogger(__name__)
 _WEATHER_CACHE_TTL_SEC = 3600.0
 _WEATHER_CACHE_LOCK = threading.Lock()
 _WEATHER_CACHE: dict[tuple[float, float, int], tuple[float, dict[date, WeatherDay]]] = {}
+_HIST_WEATHER_CACHE: dict[tuple[float, float, str], dict[int, tuple[float | None, float | None]]] = {}
+
+
+def fetch_historical_weather(
+    lat: float, lon: float, start_dt: datetime, timeout: int = 5
+) -> tuple[float | None, float | None]:
+    """Fetch historical hourly (temp_c, dewpoint_c) from Open-Meteo Archive for an activity.
+
+    Fills missing weather metadata on Apple Watch / Intervals Companion activities so
+    heat & dewpoint speed correction works reliably during warm months. Gracefully
+    returns (None, None) when offline or out of range.
+    """
+    d_iso = start_dt.date().isoformat()
+    cache_key = (round(lat, 2), round(lon, 2), d_iso)
+    with _WEATHER_CACHE_LOCK:
+        cached_day = _HIST_WEATHER_CACHE.get(cache_key)
+    if cached_day is not None:
+        return cached_day.get(start_dt.hour, (None, None))
+
+    # Open-Meteo archive has ~2-5 day lag; use forecast past_days for very recent dates
+    days_ago = (date.today() - start_dt.date()).days
+    if days_ago < 0:
+        return (None, None)
+    if days_ago <= 5:
+        url = "https://api.open-meteo.com/v1/forecast"
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "hourly": "temperature_2m,dew_point_2m",
+            "past_days": max(2, days_ago + 1),
+            "forecast_days": 1,
+            "timezone": "Europe/Amsterdam",
+        }
+    else:
+        url = "https://archive-api.open-meteo.com/v1/archive"
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "start_date": d_iso,
+            "end_date": d_iso,
+            "hourly": "temperature_2m,dew_point_2m",
+            "timezone": "Europe/Amsterdam",
+        }
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+        resp.raise_for_status()
+        hourly = resp.json().get("hourly") or {}
+        times = hourly.get("time") or []
+        temps = hourly.get("temperature_2m") or []
+        dews = hourly.get("dew_point_2m") or []
+        day_map: dict[int, tuple[float | None, float | None]] = {}
+        for i, t_str in enumerate(times):
+            if not str(t_str).startswith(d_iso):
+                continue
+            try:
+                hr_i = int(str(t_str)[11:13])
+            except Exception:
+                continue
+            tc = float(temps[i]) if i < len(temps) and temps[i] is not None else None
+            dc = float(dews[i]) if i < len(dews) and dews[i] is not None else None
+            day_map[hr_i] = (round(tc, 1) if tc is not None else None, round(dc, 1) if dc is not None else None)
+        if day_map:
+            with _WEATHER_CACHE_LOCK:
+                _HIST_WEATHER_CACHE[cache_key] = day_map
+            return day_map.get(start_dt.hour, (None, None))
+    except Exception as exc:
+        logger.debug("Open-Meteo historical weather lookup failed for %s: %s", d_iso, exc)
+    return (None, None)
 
 
 def compute_heat_pace_factor(temp_c: float, humidity_pct: float) -> tuple[float, str]:

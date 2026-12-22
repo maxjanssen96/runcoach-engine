@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from engine.calibration import compute_hr_zones
+from engine.calibration import _vo2_from_velocity_m_per_min, compute_hr_zones
 from models import Athlete, PlannedWorkout, WorkoutStep
 
 
@@ -268,11 +268,18 @@ def compute_submax_hrr60(
     times: list[float],
     filtered_hrs: list[float],
     watch_intervals: list[dict[str, Any]] | None = None,
+    velocities: list[float] | None = None,
 ) -> dict[str, Any]:
-    """Passively log Lamberts & Daanen standardized HRR60 after structured work intervals (>=145 bpm)."""
+    """Passively log Lamberts & Daanen standardized HRR60 after verified work->recovery intervals.
+
+    When `velocities` is provided, requires a genuine recovery speed drop
+    (`mean_v_rec <= 0.72 * mean_v_work` or `mean_v_rec < 1.8 m/s`) so 1 km auto-laps
+    on continuous steady easy runs never log meaningless 1-2 bpm HRR60 noise.
+    """
     if not watch_intervals or len(times) < 120 or len(filtered_hrs) < 120:
         return {}
     n = min(len(times), len(filtered_hrs))
+    has_v = bool(velocities is not None and len(velocities) >= n)
     drops: list[float] = []
     for idx in range(len(watch_intervals) - 1):
         work = watch_intervals[idx]
@@ -287,6 +294,23 @@ def compute_submax_hrr60(
         if en_i is None:
             continue
         t_end = float(times[max(0, min(n - 1, int(en_i) - 1))])
+        if has_v and velocities is not None:
+            w_vs = [
+                float(velocities[i] or 0.0)
+                for i in range(n)
+                if (t_end - min(60.0, w_dur)) <= float(times[i]) <= t_end
+            ]
+            r_vs = [
+                float(velocities[i] or 0.0)
+                for i in range(n)
+                if (t_end + 5.0) <= float(times[i]) <= (t_end + 60.0)
+            ]
+            if len(w_vs) >= 10 and len(r_vs) >= 10:
+                mv_w = sum(w_vs) / len(w_vs)
+                mv_r = sum(r_vs) / len(r_vs)
+                # Reject continuous steady 1km auto-laps (no genuine recovery slow-down)
+                if mv_w < 1.8 or (mv_r > mv_w * 0.72 and mv_r >= 1.8):
+                    continue
         end_hrs = [
             float(filtered_hrs[i])
             for i in range(n)
@@ -300,11 +324,397 @@ def compute_submax_hrr60(
         if len(end_hrs) >= 8 and len(rec_hrs) >= 8:
             hr_end = sum(end_hrs) / len(end_hrs)
             hr_60 = sum(rec_hrs) / len(rec_hrs)
-            if hr_end >= 145.0 and 0.0 <= (hr_end - hr_60) <= 85.0:
+            if hr_end >= 148.0 and 4.0 <= (hr_end - hr_60) <= 85.0:
                 drops.append(hr_end - hr_60)
     if not drops:
         return {}
     return {"hrr60_bpm": round(sum(drops) / len(drops), 1)}
+
+
+def _expected_hr_for_speed(v_mps: float, athlete: Athlete | None) -> float | None:
+    """Physiological expected heart rate (bpm) at running velocity via Daniels VO2 + %HRR."""
+    if athlete is None or v_mps < 1.2:
+        return None
+    vdot = max(24.0, float(athlete.vdot))
+    hrr = max(50.0, float(athlete.hr_max - athlete.hr_rest))
+    vo2 = _vo2_from_velocity_m_per_min(v_mps * 60.0)
+    pct_hrr = max(0.35, min(1.0, (vo2 - 3.5) / max(15.0, vdot - 3.5)))
+    return float(athlete.hr_rest) + pct_hrr * hrr
+
+
+def detect_cadence_lock_stream(
+    times: list[float],
+    eff_v: list[float],
+    heartrates: list[float],
+    cadences: list[float],
+    athlete: Athlete | None = None,
+) -> dict[str, Any]:
+    """Multi-evidence 1 Hz optical PPG cadence-lock & cold-start artifact detector (v2).
+
+    Grounded in PPG motion-artifact & Viterbi frequency-tracking literature
+    (Zhang et al. 2015 IEEE TBME; Temko 2017 IEEE TBME; Gillinov et al. 2017 MSSE;
+    Bent et al. 2020 npj Digital Medicine; Fuller et al. 2020 JMIR).
+
+    Separates true optical PPG mode-capture from legitimate physiological HR-cadence
+    coincidence (low-cadence progressions, threshold runs, smooth late-run cardiac drift)
+    via five orthogonal channels on zero-lag velocity:
+      A1. Upward lock-in step-jump (+10..12 bpm in 10-15s at flat pace landing on CAD)
+      A2. Cold-weather / mid-run unlock drop (-11..13 bpm in 10-15s at flat/faster pace)
+      B1. Half-cadence (0.5x stride-rate) optical dropout lock
+      B2. Multi-evidence 1:1 pinning with physiological expected-HR residual & drift guard
+      D1/D2. Inter-lock hysteresis contamination bridging + +-10s morphological dilation
+    """
+    m = min(len(times), len(eff_v), len(heartrates), len(cadences))
+    empty: dict[str, Any] = {
+        "locked_mask": [False] * m,
+        "active_flags": [False] * m,
+        "cadence_lock_pct": 0.0,
+        "cadence_locked": False,
+        "clean_avg_hr": None,
+        "lock_events": [],
+    }
+    if m < 60:
+        return empty
+
+    raw_cads = [float(cadences[i] or 0.0) for i in range(m) if float(cadences[i] or 0.0) > 40.0]
+    if not raw_cads:
+        return empty
+    med_cad = sorted(raw_cads)[len(raw_cads) // 2]
+    cad_mult = 2.0 if med_cad < 120.0 else 1.0
+
+    t0 = float(times[0])
+    cads = [float(cadences[i] or 0.0) * cad_mult for i in range(m)]
+    hrs = [float(heartrates[i] or 0.0) for i in range(m)]
+    vs = [float(eff_v[i] or 0.0) for i in range(m)]
+
+    active_flags = [
+        (vs[i] >= 1.4 and 70.0 <= hrs[i] <= 220.0 and 135.0 <= cads[i] <= 215.0)
+        for i in range(m)
+    ]
+    active_cnt = sum(1 for f in active_flags if f)
+    if active_cnt < 60:
+        empty["active_flags"] = active_flags
+        return empty
+
+    # Speed-adjusted intra-run reference EF from unpinned active seconds (after 2 min warmup)
+    # Allows accurate pace-controlled excess-HR estimation even when `athlete` is omitted.
+    unpinned_efs = [
+        (vs[i] * 60.0) / hrs[i]
+        for i in range(m)
+        if active_flags[i] and (times[i] - t0) >= 120.0 and abs(hrs[i] - cads[i]) > 10.0 and hrs[i] >= 110.0
+    ]
+    unpinned_ef = sorted(unpinned_efs)[len(unpinned_efs) // 2] if len(unpinned_efs) >= 60 else None
+
+    def _intra_exp_hr(v_mps: float) -> float | None:
+        if unpinned_ef is None or unpinned_ef <= 0.3 or v_mps < 1.2:
+            return None
+        return (v_mps * 60.0) / unpinned_ef
+
+    def _idx_at_offset(idx: int, dt_sec: float) -> int | None:
+        target = times[idx] + dt_sec
+        j = idx
+        if dt_sec < 0.0:
+            while j > 0 and times[j] > target:
+                j -= 1
+            return j if abs((times[j] - times[idx]) - dt_sec) <= 5.0 else None
+        while j < m - 1 and times[j] < target:
+            j += 1
+        return j if abs((times[j] - times[idx]) - dt_sec) <= 5.0 else None
+
+    def _seg_medians(lo: int, hi: int) -> tuple[float, float, float, int]:
+        sh: list[float] = []
+        sv: list[float] = []
+        sc: list[float] = []
+        for k in range(max(0, lo), min(m, hi)):
+            if active_flags[k]:
+                sh.append(hrs[k])
+                sv.append(vs[k])
+                sc.append(cads[k])
+        if not sh:
+            return (0.0, 0.0, 0.0, 0)
+        sh.sort()
+        sv.sort()
+        sc.sort()
+        mid = len(sh) // 2
+        return (sh[mid], sv[mid], sc[mid], len(sh))
+
+    locked_mask = [False] * m
+    events: list[str] = []
+
+    # --- Channel A1: Upward Lock-In Step Jump (flat zero-lag pace + abrupt jump onto cadence) ---
+    i = 0
+    while i < m:
+        if not active_flags[i] or (times[i] - t0) < 95.0:
+            i += 1
+            continue
+        jumped = False
+        for lag in (10.0, 15.0):
+            j = _idx_at_offset(i, -lag)
+            if j is None or not active_flags[j]:
+                continue
+            if (hrs[i] - hrs[j]) < (10.0 if lag <= 10.5 else 12.0):
+                continue
+            pre_lo = _idx_at_offset(j, -15.0)
+            post_hi = _idx_at_offset(i, 20.0)
+            if pre_lo is None or post_hi is None:
+                continue
+            pre_hr, pre_v, _pre_c, pre_n = _seg_medians(pre_lo, j + 1)
+            post_hr, post_v, post_c, post_n = _seg_medians(i, post_hi + 1)
+            if pre_n < 8 or post_n < 10:
+                continue
+            if (
+                (post_v - pre_v) < 0.25
+                and (post_hr - pre_hr) >= 9.0
+                and abs(post_hr - post_c) <= 6.5
+                and post_hr >= 148.0
+            ):
+                events.append(f"lock_in@{int(times[i] - t0)}s")
+                for k in range(j, min(m, post_hi + 1)):
+                    if active_flags[k] and hrs[k] >= pre_hr + 6.0:
+                        locked_mask[k] = True
+                k = post_hi + 1
+                miss = 0
+                while k < m:
+                    if active_flags[k] and abs(hrs[k] - cads[k]) <= 6.5 and hrs[k] >= pre_hr + 7.0:
+                        locked_mask[k] = True
+                        miss = 0
+                    elif active_flags[k]:
+                        miss += 1
+                        if miss >= 15:
+                            break
+                    k += 1
+                i = max(post_hi, k - miss)
+                jumped = True
+                break
+        if not jumped:
+            i += 1
+
+    # --- Channel A2: Cold-Weather / Mid-Run Unlock Drop (abrupt downward snap at flat/faster pace) ---
+    i = 0
+    while i < m:
+        if not active_flags[i] or (times[i] - t0) < 120.0:
+            i += 1
+            continue
+        dropped = False
+        for lag in (10.0, 15.0):
+            j = _idx_at_offset(i, -lag)
+            if j is None or not active_flags[j]:
+                continue
+            if (hrs[i] - hrs[j]) > (-10.0 if lag <= 10.5 else -12.0):
+                continue
+            pre_lo = _idx_at_offset(j, -20.0)
+            post_hi = _idx_at_offset(i, 25.0)
+            if pre_lo is None or post_hi is None:
+                continue
+            pre_hr, pre_v, pre_c, pre_n = _seg_medians(pre_lo, j + 1)
+            post_hr, post_v, _post_c, post_n = _seg_medians(i, post_hi + 1)
+            if pre_n < 10 or post_n < 12:
+                continue
+            near_cad_tol = 14.0 if (times[i] - t0) <= 600.0 else 10.0
+            min_sustained = 11.0 if (times[i] - t0) <= 600.0 else 13.0
+            if (
+                (pre_hr - post_hr) >= min_sustained
+                and (post_v - pre_v) >= -0.15
+                and pre_hr >= 148.0
+                and abs(pre_hr - pre_c) <= near_cad_tol
+            ):
+                events.append(f"unlock_drop@{int(times[i] - t0)}s")
+                k = i
+                below = 0
+                while k >= 0 and (times[k] - t0) >= 60.0:
+                    if active_flags[k]:
+                        if hrs[k] >= post_hr + 5.5 and vs[k] <= post_v + 0.35:
+                            locked_mask[k] = True
+                            below = 0
+                        else:
+                            below += 1
+                            if below >= 10:
+                                break
+                    k -= 1
+                i = post_hi
+                dropped = True
+                break
+        if not dropped:
+            i += 1
+
+    # --- Channel B: Windowed 1:1 Pinning + 0.5x Half-Cadence Dropout (30s windows, stride 10) ---
+    win = 30
+    step = 10
+    for start in range(0, max(1, m - win + 1), step):
+        end = min(m, start + win)
+        diffs: list[float] = []
+        abs_diffs: list[float] = []
+        hrs_w: list[float] = []
+        cads_w: list[float] = []
+        vs_w: list[float] = []
+        for idx in range(start, end):
+            if active_flags[idx]:
+                d_i = hrs[idx] - cads[idx]
+                diffs.append(d_i)
+                abs_diffs.append(abs(d_i))
+                hrs_w.append(hrs[idx])
+                cads_w.append(cads[idx])
+                vs_w.append(vs[idx])
+        if len(diffs) < 18:
+            continue
+        cnt_w = len(diffs)
+        mean_hr = sum(hrs_w) / cnt_w
+        mean_cad = sum(cads_w) / cnt_w
+        mean_v = sum(vs_w) / cnt_w
+        mean_abs_d = sum(abs_diffs) / cnt_w
+        mean_d = sum(diffs) / cnt_w
+        std_d = (sum((x - mean_d) ** 2 for x in diffs) / cnt_w) ** 0.5
+        std_hr = (sum((x - mean_hr) ** 2 for x in hrs_w) / cnt_w) ** 0.5
+        std_cad = (sum((x - mean_cad) ** 2 for x in cads_w) / cnt_w) ** 0.5
+
+        # B1: Half-cadence (0.5x stride-rate) optical dropout lock (e.g. ~85 bpm during active run)
+        mean_half_d = sum(abs(hrs_w[k] - 0.5 * cads_w[k]) for k in range(cnt_w)) / cnt_w
+        if (
+            (times[start] - t0) >= 120.0
+            and mean_v >= 1.8
+            and mean_hr <= 105.0
+            and mean_half_d <= 4.0
+            and std_hr <= 3.0
+        ):
+            for idx in range(start, end):
+                if active_flags[idx]:
+                    locked_mask[idx] = True
+            continue
+
+        # B2: 1:1 Cadence Pinning candidate
+        if not (mean_hr >= 145.0 and mean_abs_d <= 4.5 and std_d <= 3.2):
+            continue
+
+        exp_hr_m = _expected_hr_for_speed(mean_v, athlete)
+        exp_hr = exp_hr_m if exp_hr_m is not None else _intra_exp_hr(mean_v)
+        hr_excess = (mean_hr - exp_hr) if exp_hr is not None else None
+
+        # Gradual cardiac drift guard (late in run >=20m, HR approached smoothly from clean baseline)
+        gradual_drift = False
+        if (times[start] - t0) >= 1200.0:
+            prev_hi = _idx_at_offset(start, -180.0)
+            prev_lo = _idx_at_offset(start, -600.0)
+            if prev_lo is not None and prev_hi is not None:
+                p_hr, p_v, _p_c, p_n = _seg_medians(prev_lo, prev_hi)
+                prev_locked_frac = sum(1 for k in range(prev_lo, prev_hi) if locked_mask[k]) / max(
+                    1, prev_hi - prev_lo
+                )
+                if p_n >= 60 and prev_locked_frac < 0.15 and abs(mean_hr - p_hr) <= 6.5 and abs(mean_v - p_v) <= 0.25:
+                    gradual_drift = True
+
+        r_hc = 0.0
+        if std_hr >= 0.4 and std_cad >= 0.8:
+            cov = sum((hrs_w[k] - mean_hr) * (cads_w[k] - mean_cad) for k in range(cnt_w)) / cnt_w
+            r_hc = cov / (std_hr * std_cad)
+
+        is_dead_lock = (
+            mean_abs_d <= 2.2
+            and std_d <= 1.8
+            and mean_hr >= 158.0
+            and (hr_excess is None or hr_excess >= 10.0)
+            and not gradual_drift
+        )
+        is_excess_lock = (
+            mean_abs_d <= 3.5
+            and std_d <= 2.6
+            and not gradual_drift
+            and hr_excess is not None
+            and hr_excess >= 14.0
+        )
+        is_cotrack_lock = (
+            mean_abs_d <= 4.5
+            and std_d <= 3.0
+            and r_hc >= 0.55
+            and not gradual_drift
+            and (
+                (hr_excess is not None and hr_excess >= 10.0)
+                or (hr_excess is None and mean_hr >= 158.0)
+            )
+        )
+        if is_dead_lock or is_excess_lock or is_cotrack_lock:
+            for idx in range(start, end):
+                if active_flags[idx]:
+                    locked_mask[idx] = True
+
+    # --- Channel D1: Inter-Lock Hysteresis / High-HR Contamination Bridge ---
+    # Viterbi PPG trackers often stick above cadence during stride/recovery transitions between
+    # confirmed locked segments (never dropping back to true HR); bridge those gaps (<= 300s).
+    locked_runs: list[tuple[int, int]] = []
+    in_run = False
+    r_start = 0
+    for idx in range(m):
+        if locked_mask[idx] and not in_run:
+            in_run = True
+            r_start = idx
+        elif not locked_mask[idx] and in_run:
+            locked_runs.append((r_start, idx - 1))
+            in_run = False
+    if in_run:
+        locked_runs.append((r_start, m - 1))
+
+    for idx_r in range(len(locked_runs) - 1):
+        g_start = locked_runs[idx_r][1] + 1
+        g_end = locked_runs[idx_r + 1][0] - 1
+        if g_end < g_start or (times[g_end] - times[g_start]) > 300.0:
+            continue
+        g_hrs = [hrs[k] for k in range(g_start, g_end + 1) if active_flags[k]]
+        g_cads = [cads[k] for k in range(g_start, g_end + 1) if active_flags[k]]
+        g_vs = [vs[k] for k in range(g_start, g_end + 1) if active_flags[k]]
+        if not g_hrs:
+            continue
+        g_hrs_s = sorted(g_hrs)
+        g_cads_s = sorted(g_cads)
+        g_vs_s = sorted(g_vs)
+        med_ghr = g_hrs_s[len(g_hrs_s) // 2]
+        min_ghr = g_hrs_s[0]
+        med_gcad = g_cads_s[len(g_cads_s) // 2]
+        med_gv = g_vs_s[len(g_vs_s) // 2]
+        exp_g = _expected_hr_for_speed(med_gv, athlete) or _intra_exp_hr(med_gv)
+        never_unlocked = min_ghr >= med_gcad - 12.0 and (
+            med_ghr >= med_gcad - 2.0 or (exp_g is not None and med_ghr >= exp_g + 12.0)
+        )
+        if never_unlocked:
+            events.append(f"bridge@{int(times[g_start] - t0)}-{int(times[g_end] - t0)}s")
+            for k in range(g_start, g_end + 1):
+                if active_flags[k]:
+                    locked_mask[k] = True
+
+    # --- Channel D2: Morphological Edge Dilation (+-10s padding around confirmed lock blocks) ---
+    if any(locked_mask):
+        dilated = list(locked_mask)
+        for idx in range(m):
+            if locked_mask[idx]:
+                lo = _idx_at_offset(idx, -10.0)
+                hi = _idx_at_offset(idx, 10.0)
+                lo_i = 0 if lo is None else lo
+                hi_i = m - 1 if hi is None else hi
+                for k in range(lo_i, hi_i + 1):
+                    if active_flags[k] and (times[k] - t0) >= 60.0:
+                        dilated[k] = True
+        locked_mask = dilated
+
+    locked_cnt = sum(1 for idx in range(m) if active_flags[idx] and locked_mask[idx])
+    lock_pct = round(100.0 * locked_cnt / active_cnt, 1)
+    clean_hr_vals = [hrs[idx] for idx in range(m) if active_flags[idx] and not locked_mask[idx]]
+    clean_post_wu = [
+        hrs[idx]
+        for idx in range(m)
+        if active_flags[idx] and not locked_mask[idx] and (times[idx] - t0) >= 240.0
+    ]
+    clean_avg_hr = (
+        round(sum(clean_hr_vals) / len(clean_hr_vals), 1)
+        if (len(clean_hr_vals) >= max(120, int(active_cnt * 0.40)) and len(clean_post_wu) >= 180)
+        else None
+    )
+
+    return {
+        "locked_mask": locked_mask,
+        "active_flags": active_flags,
+        "cadence_lock_pct": lock_pct,
+        "cadence_locked": lock_pct >= 35.0,
+        "clean_avg_hr": clean_avg_hr,
+        "lock_events": events[:12],
+    }
 
 
 def compute_stream_physiology(
@@ -314,6 +724,7 @@ def compute_stream_physiology(
     athlete: Athlete,
     distances: list[float] | None = None,
     altitudes: list[float] | None = None,
+    cadence_locked: bool = False,
 ) -> dict[str, Any]:
     """Compute second-by-second TRIMP, 30s Normalized GAP Speed, and 5-zone HR time-in-zone."""
     out: dict[str, Any] = {}
@@ -419,10 +830,11 @@ def compute_stream_physiology(
         else:
             zone_secs[4] += dt
 
-    if active_sec >= 120.0 and clean_hr_sec >= 60.0:
+    if active_sec >= 120.0 and clean_hr_sec >= 60.0 and not cadence_locked:
         clean_frac = clean_hr_sec / active_sec
-        # Only trust stream TRIMP when >=40% of active running time had clean (non-cadence-locked) HR
-        if clean_frac >= 0.40:
+        # Only trust stream TRIMP & 5-zone HR distribution when >=65% of active running time
+        # had verified clean (non-cadence-locked) HR; scaling smaller fragments amplifies artifacts.
+        if clean_frac >= 0.65:
             scaled_trimp = trimp_integral / min(1.0, clean_frac)
             out["stream_trimp"] = round(scaled_trimp, 1)
             out["hr_zone_pct"] = {
@@ -558,8 +970,8 @@ def evaluate_workout_step_execution(
             s_end = t0 + seg["end_sec"]
         seg_dur = seg["planned_sec"]
         eval_v = short_v if seg_dur < 60 else long_v
-        # Tiny transition allowance only for time-in-range (centered Δd/Δt has 0s phase lag)
-        pace_lag = 2.0 if seg_dur < 60 else 4.0
+        # Realistic acceleration / GPS lag allowance (5s for short 20s strides, 4s for main blocks)
+        pace_lag = 5.0 if seg_dur < 60 else 4.0
         # Skip initial 60s cardiac kinetics onset lag only on steady/work blocks >= 180s (not warmup)
         hr_lag = 60.0 if (seg_dur >= 180 and seg["step_type"] == "active") else 0.0
 

@@ -29,40 +29,68 @@ from engine.external_sport import (
 from models import RUN_SPORTS, Activity, Athlete, FitnessSnapshot, ReadinessCheckin
 
 
+def _is_strength_sport(sport_type: str) -> bool:
+    """Identify strength/gym workouts (excluded from running load & planning)."""
+    s = (sport_type or "").lower()
+    return s == "workout" or any(k in s for k in ("weight", "strength", "crossfit", "gym", "kracht"))
+
+
 def compute_activity_loads(act: Activity, athlete: Athlete) -> Activity:
     """Populate trimp, rtss, training_load (CV), mech_load (orthopedic) & efficiency_factor."""
     dur_min = max(0.0, act.moving_time_sec / 60.0)
-    is_run = act.sport_type.lower() in RUN_SPORTS
+    sport_l = act.sport_type.lower()
+    is_run = sport_l in RUN_SPORTS
+    if _is_strength_sport(sport_l):
+        act.trimp = 0.0
+        act.rtss = 0.0
+        act.training_load = 0.0
+        act.mech_load = 0.0
+        act.efficiency_factor = None
+        return act
 
-    # 1. Banister exponential TRIMP (sex-specific physiological curve)
-    # Priority 1: Second-by-second integrated TRIMP from clean (non-cadence-locked) HR stream (corrects Jensen's inequality).
+    # 1. Banister exponential TRIMP anchored to personal LTHR (Manzi et al. 2009: 1h @ LTHR = 100 CV units)
+    # Priority 1: Second-by-second integrated TRIMP from verified clean HR stream (corrects Jensen's inequality).
     # Priority 2: Whole-run Banister TRIMP fallback (with cadence-lock guard).
     raw = act.raw_json if isinstance(act.raw_json, dict) else {}
     cadence_locked = is_run and is_cadence_locked_hr(act, athlete)
+    lock_pct_val = float(raw.get("cadence_lock_pct") or 0.0)
     effective_hr: float | None = act.avg_hr
     if cadence_locked:
         clean_hr = raw.get("clean_avg_hr")
-        effective_hr = float(clean_hr) if clean_hr and float(clean_hr) > athlete.hr_rest + 15 else None
+        # Only fall back to clean_avg_hr if a substantial clean segment (<55% locked) was verified
+        if clean_hr and float(clean_hr) > athlete.hr_rest + 15 and lock_pct_val < 55.0:
+            effective_hr = float(clean_hr)
+        else:
+            effective_hr = None
+
+    hrr = max(50.0, float(athlete.hr_max - athlete.hr_rest))
+    is_female = athlete.sex.lower() == "female"
+    trimp_a = 0.86 if is_female else 0.64
+    trimp_b = 1.67 if is_female else 1.92
+    lthr_val = (
+        float(athlete.lthr)
+        if (athlete.lthr and 115 <= athlete.lthr < athlete.hr_max)
+        else float(round(athlete.hr_rest + 0.85 * hrr))
+    )
+    delta_lthr = max(0.70, min(0.95, (lthr_val - athlete.hr_rest) / hrr))
+    trimp_norm_ref = 60.0 * delta_lthr * trimp_a * math.exp(trimp_b * delta_lthr)
 
     trimp = 0.0
     stream_trimp_val = raw.get("stream_trimp")
-    if is_run and stream_trimp_val is not None and float(stream_trimp_val) > 0:
+    if is_run and not cadence_locked and stream_trimp_val is not None and float(stream_trimp_val) > 0:
         trimp = float(stream_trimp_val)
     elif effective_hr and effective_hr > athlete.hr_rest + 15 and dur_min > 0:
-        hrr = max(50.0, athlete.hr_max - athlete.hr_rest)
         delta_hr = max(0.05, min(1.0, (effective_hr - athlete.hr_rest) / hrr))
-        if athlete.sex.lower() == "female":
-            trimp = dur_min * delta_hr * 0.86 * math.exp(1.67 * delta_hr)
-        else:
-            trimp = dur_min * delta_hr * 0.64 * math.exp(1.92 * delta_hr)
+        trimp = dur_min * delta_hr * trimp_a * math.exp(trimp_b * delta_hr)
 
-    # 2. Grade-Adjusted Normalized Pace rTSS (30s v^4 Normalized Speed when available, else whole-run GAP)
+    # 2. Metabolic Grade-Adjusted Pace rTSS (p=3.2 harmonizes Easy pace with TRIMP & Optimizer across all VDOTs)
+    # 3. Cumulative Tissue Damage Mechanical Load (Edwards 2018; Paquette 2020: speed^1.65 on easy_mid + cadence)
     rtss = 0.0
     mech_load = 0.0
     if is_run and act.distance_m > 200 and act.moving_time_sec > 60:
         paces = pace_zones_from_vdot(athlete.vdot)
         threshold_speed = 1000.0 / paces.threshold_fast_sec  # m/s
-        easy_speed = 1000.0 / paces.easy_slow_sec  # m/s
+        easy_mid_speed = 1000.0 / ((paces.easy_fast_sec + paces.easy_slow_sec) / 2.0)  # m/s
         gap_dist = act.distance_m + 8.0 * max(0.0, act.elevation_gain_m)
         grade_factor = gap_dist / max(1.0, act.distance_m)
         norm_spd = raw.get("norm_speed_mps")
@@ -71,53 +99,49 @@ def compute_activity_loads(act: Activity, athlete: Athlete) -> Activity:
             gap_speed = float(norm_spd) if raw.get("gap_applied") else (float(norm_spd) * grade_factor)
         else:
             gap_speed = gap_dist / act.moving_time_sec
-        intensity_factor = max(0.45, min(1.25, gap_speed / max(1.5, threshold_speed)))
-        rtss = (act.moving_time_sec / 3600.0) * (intensity_factor ** 2) * 100.0
+        intensity_factor = max(0.50, min(1.25, gap_speed / max(1.5, threshold_speed)))
+        rtss = (act.moving_time_sec / 3600.0) * (intensity_factor ** 3.2) * 100.0
 
-        # 3. External Mechanical / Musculoskeletal Impact Load
-        # Ground reaction forces scale super-linearly with speed (~v^1.35), hill/eccentric braking,
-        # and verified speed-controlled biomechanical fatigue drift (GCT > +3.5%, Paquette et al. 2020)
         dist_km = act.distance_m / 1000.0
         raw_speed = act.distance_m / act.moving_time_sec
-        speed_ratio = max(0.70, min(1.55, raw_speed / max(1.5, easy_speed)))
+        speed_ratio = max(0.70, min(1.55, raw_speed / max(1.5, easy_mid_speed)))
         elev_per_km = max(0.0, act.elevation_gain_m) / max(1.0, dist_km)
         hill_impact = 1.0 + min(0.35, elev_per_km * 0.006)
         ecc_down = raw.get("eccentric_downhill_mult")
         if ecc_down is not None and float(ecc_down) > 1.0:
             hill_impact = max(hill_impact, min(1.35, float(ecc_down)))
+        cad_mult = 1.0
+        if act.avg_cadence and 135.0 <= act.avg_cadence <= 205.0:
+            cad_mult = max(0.92, min(1.08, 1.0 + (165.0 - act.avg_cadence) * 0.0035))
         gct_drift = raw.get("gct_drift_pct")
         fatigue_mech_mult = 1.0
         if gct_drift is not None and float(gct_drift) > 3.5:
             fatigue_mech_mult = 1.0 + min(0.15, (float(gct_drift) - 3.5) * 0.025)
-        mech_load = dist_km * (speed_ratio ** 1.35) * hill_impact * fatigue_mech_mult * 5.2
+        mech_load = dist_km * (speed_ratio ** 1.65) * hill_impact * cad_mult * fatigue_mech_mult * 5.65
 
-    # Normalize TRIMP to roughly TSS scale (1h at ~85% HRR ≈ 100 load units):
-    # At 85% HRR, Banister female TRIMP is 181.4 vs male 166.9, so female ref must be higher (~185 vs 175)
-    # to avoid systematically inflating female cardio load & ACWR by +15-20% relative to rTSS/optimizer.
-    trimp_norm_ref = 185.0 if athlete.sex.lower() == "female" else 175.0
-    trimp_scaled = trimp * (100.0 / trimp_norm_ref)
+    trimp_scaled = trimp * (100.0 / max(100.0, trimp_norm_ref))
 
     if is_run:
         if trimp_scaled > 0 and rtss > 0:
             load = 0.55 * trimp_scaled + 0.45 * rtss
-        elif trimp_scaled > 0:
-            load = trimp_scaled
         elif rtss > 0:
             load = rtss
+        elif trimp_scaled > 0:
+            load = trimp_scaled
         else:
             load = dur_min * 0.75
     else:
         # Cross-training loads cardiovascular system partially, with 0 running orthopedic impact
-        factor = 0.55 if act.sport_type.lower() in ("ride", "virtualride", "swim") else 0.30
+        factor = 0.55 if sport_l in ("ride", "virtualride", "swim") else 0.30
         load = (trimp_scaled if trimp_scaled > 0 else dur_min * 0.5) * factor
         mech_load = 0.0
 
-    # Aerobic Efficiency Factor: Grade- & Heat-Adjusted speed (m/min) per bpm
+    # Aerobic Efficiency Factor: Grade- & Heat/Dewpoint-Adjusted speed (m/min) per bpm
     # Requires >= 20 min (1200s) steady-state running & clean (non-cadence-locked) HR
     eff = None
     if is_run and effective_hr and effective_hr > 90 and act.moving_time_sec >= 1200:
         gap_dist = act.distance_m + 8.0 * max(0.0, act.elevation_gain_m)
-        heat_corr = _heat_speed_correction(raw)
+        heat_corr = _heat_speed_correction(raw, vdot=athlete.vdot)
         eff = round(((gap_dist / dur_min) * heat_corr) / effective_hr, 4)
 
     act.trimp = round(trimp, 1)
@@ -135,7 +159,7 @@ def is_hard_session(act: Activity, athlete: Athlete) -> bool:
     zones = compute_hr_zones(athlete)
     if act.training_load >= 68 or act.mech_load >= 65:
         return True
-    if act.avg_hr and act.avg_hr > zones.z3_max:
+    if act.avg_hr and act.avg_hr > zones.z3_max and not is_cadence_locked_hr(act, athlete):
         return True
     if act.moving_time_sec >= 70 * 60:
         return True
@@ -164,7 +188,7 @@ def compute_fitness_snapshot(
         )
         else a
         for a in activities
-        if a.run_date <= as_of
+        if a.run_date <= as_of and not _is_strength_sport(a.sport_type)
     ]
 
     # Build daily CV & Mechanical load maps over last 140 days up to as_of
@@ -312,8 +336,29 @@ def compute_fitness_snapshot(
     prev_weekly_min = sum(a.moving_time_sec / 60.0 for a in runs_prev_7d)
     recent_longest_min_21d = max((a.moving_time_sec / 60.0 for a in runs_21d), default=0.0)
     recent_longest_min_30d = max((a.moving_time_sec / 60.0 for a in runs_30d), default=0.0)
+    recent_longest_km_30d = max((a.distance_m / 1000.0 for a in runs_30d), default=0.0)
     recent_longest_km_28d = max((a.distance_m / 1000.0 for a in runs_28d), default=0.0)
     avg_weekly_km_28d = sum(a.distance_m / 1000.0 for a in runs_28d) / 4.0
+
+    # Nielsen (2025) pause-decay: if there was a >=10d hiatus, attenuate >18d-old longest anchors
+    runs_18d = [a for a in runs_30d if a.run_date >= as_of - timedelta(days=17)]
+    max_min_18d = max((a.moving_time_sec / 60.0 for a in runs_18d), default=0.0)
+    max_km_18d = max((a.distance_m / 1000.0 for a in runs_18d), default=0.0)
+    run_dates_30 = sorted({a.run_date for a in runs_30d})
+    had_gap_10d = False
+    if run_dates_30:
+        if (as_of - run_dates_30[-1]).days >= 10:
+            had_gap_10d = True
+        for gi in range(1, len(run_dates_30)):
+            if (run_dates_30[gi] - run_dates_30[gi - 1]).days >= 10:
+                had_gap_10d = True
+                break
+    if had_gap_10d and recent_longest_min_30d > max_min_18d and max_min_18d > 0:
+        recent_longest_min_30d = 0.5 * max_min_18d + 0.5 * recent_longest_min_30d
+        recent_longest_km_30d = 0.5 * max_km_18d + 0.5 * recent_longest_km_30d
+
+    # Strength training is predominantly upper-body and self-scheduled by the athlete -> no running interference gate
+    recent_strength_24h = False
 
     # Compute match-normalized 5-week blocks and take top-3 active blocks so:
     # (a) 0.86 football week scaling never compounds geometrically week-over-week into a volume collapse, and
@@ -398,39 +443,68 @@ def compute_fitness_snapshot(
             * 100.0
         )
 
-    # Personal HR-Pace regression & durability-adjusted race predictions
+    # Personal HR-Pace regression & continuous durability-adjusted race predictions (Emig & Peltonen 2020; Smyth 2022)
     _, _, hr_r2, hr_n = fit_hr_pace_profile(athlete, enriched, as_of)
+    dur_est = 0.85
+    if isinstance(getattr(athlete, "twin_profile", None), dict) and athlete.twin_profile.get("durability_index"):
+        dur_est = float(athlete.twin_profile["durability_index"])
     pred_5k, pred_10k, pred_hm = predict_race_times(
-        athlete.vdot, weekly_km_avg=avg_weekly_km_28d, longest_km_recent=recent_longest_km_28d
+        athlete.vdot,
+        weekly_km_avg=avg_weekly_km_28d,
+        longest_km_recent=recent_longest_km_28d,
+        durability_index=dur_est,
     )
 
     # Readiness score (0.0 - 1.0)
+    # Eliminate wellness double-counting: ignore synthetic 'Auto wellness sync (Intervals.icu)' check-ins
+    # whenever live objective `wellness_summary.has_data` is already active!
+    has_live_wellness = bool(wellness_summary is not None and getattr(wellness_summary, "has_data", False))
+    effective_readiness = latest_readiness
+    if (
+        has_live_wellness
+        and latest_readiness is not None
+        and "auto wellness sync" in (latest_readiness.note or "").lower()
+        and not latest_readiness.sick
+        and latest_readiness.soreness == 0
+    ):
+        effective_readiness = None
+
     readiness = 0.85
-    if latest_readiness:
-        if latest_readiness.sick or latest_readiness.soreness >= 3:
+    if effective_readiness:
+        if effective_readiness.sick or effective_readiness.soreness >= 3:
             readiness = 0.15
         else:
-            e_norm = (latest_readiness.energy - 1) / 4.0
-            s_norm = (latest_readiness.sleep_quality - 1) / 4.0
-            sore_pen = {0: 0.0, 1: 0.12, 2: 0.32, 3: 0.70}.get(latest_readiness.soreness, 0.0)
+            e_norm = (effective_readiness.energy - 1) / 4.0
+            s_norm = (effective_readiness.sleep_quality - 1) / 4.0
+            sore_pen = {0: 0.0, 1: 0.12, 2: 0.32, 3: 0.70}.get(effective_readiness.soreness, 0.0)
             rhr_pen = 0.0
-            if latest_readiness.resting_hr and latest_readiness.resting_hr > athlete.hr_rest + 5:
-                rhr_pen = min(0.25, (latest_readiness.resting_hr - athlete.hr_rest - 4) * 0.03)
+            if effective_readiness.resting_hr and effective_readiness.resting_hr > athlete.hr_rest + 5:
+                rhr_pen = min(0.25, (effective_readiness.resting_hr - athlete.hr_rest - 4) * 0.03)
             readiness = max(0.15, min(1.0, 0.50 * e_norm + 0.35 * s_norm + 0.15 - sore_pen - rhr_pen))
 
     # --- Composite Dual-Load Injury Risk Score (0.0 - 1.0) ---
+    # Evidence-weighted (Frandsen/Nielsen 2025 BJSM; Impellizzeri 2020/2021; Busso 2003):
+    # Tempers raw ACWR ratio dominance while directly tracking single-session spikes, 4d binges & biometrics.
     sens_mult = {"conservative": 1.15, "balanced": 1.0, "ambitious": 0.88}.get(
         athlete.preferences.injury_sensitivity, 1.0
     )
 
     risk = 0.12
-    # 1. Dominant Uncoupled ACWR (CV or Mechanical!)
-    if acwr > 1.18:
-        risk += min(0.45, (acwr - 1.18) * 1.05)
-    # Extra orthopedic penalty when mechanical ACWR specifically spikes above 1.26
-    if mech_acwr > 1.26:
-        risk += min(0.18, (mech_acwr - 1.26) * 0.45)
-    # 2. Week-over-week volume jump (compare against max of prev 7d and proven 28d chronic capacity so returning from deload isn't flagged)
+    # 1. Dominant Uncoupled ACWR (tempered per Impellizzeri 2020/2021 while keeping strong overload guard)
+    if acwr > 1.20:
+        risk += min(0.40, (acwr - 1.20) * 0.90)
+    # Extra orthopedic penalty when mechanical ACWR specifically spikes above 1.28
+    if mech_acwr > 1.28:
+        risk += min(0.16, (mech_acwr - 1.28) * 0.42)
+    # 1b. Direct Nielsen (2025 BJSM) single-session spike risk (latest 7d longest vs prior 30d longest)
+    if runs_7d:
+        prev_30_runs = [a for a in runs_30d if a.run_date < d7]
+        prev_max_km = max((a.distance_m / 1000.0 for a in prev_30_runs), default=0.0)
+        cur_max_km = max((a.distance_m / 1000.0 for a in runs_7d), default=0.0)
+        if prev_max_km >= 3.0 and cur_max_km > prev_max_km * 1.15:
+            spike_ratio = (cur_max_km / prev_max_km) - 1.15
+            risk += min(0.22, spike_ratio * 0.45)
+    # 2. Week-over-week volume jump (compare against max of prev 7d and proven 28d chronic capacity)
     vol_jump_ref = max(prev_weekly_min, chronic_weekly_min_28d * 0.92)
     if vol_jump_ref >= 45 and weekly_min > vol_jump_ref * 1.15:
         jump = (weekly_min / vol_jump_ref) - 1.15
@@ -441,31 +515,34 @@ def compute_fitness_snapshot(
     # 4. Negative efficiency trend (cardiac drift / fatigue)
     if eff_trend_pct < -3.5:
         risk += min(0.18, abs(eff_trend_pct + 3.5) * 0.035)
-    # 5. Low TSB / clustered hard load (allow normal Monday-morning TSB right after Sunday long run/match)
+    # 5. Low TSB / clustered hard load
     if tsb < -24:
         risk += min(0.20, abs(tsb + 24) * 0.015)
     if hard_days_7d >= 3:
         risk += 0.14
-    # 6. Subjective soreness / sickness
-    if latest_readiness:
-        if latest_readiness.sick:
+    # 6. Subjective soreness / sickness (manual check-in)
+    if effective_readiness:
+        if effective_readiness.sick:
             risk = max(risk, 0.90)
-        elif latest_readiness.soreness >= 3:
+        elif effective_readiness.soreness >= 3:
             risk = max(risk, 0.92)
-        elif latest_readiness.soreness == 2:
+        elif effective_readiness.soreness == 2:
             risk += 0.25
-        elif latest_readiness.soreness == 1:
+        elif effective_readiness.soreness == 1:
             risk += 0.08
-        if latest_readiness.energy <= 2:
+        if effective_readiness.energy <= 2:
             risk += 0.12
 
-    # 7. Objective autonomic biometrics (HRV 7d vs 60d SWC, RHR, sleep, respiration)
-    if wellness_summary is not None and getattr(wellness_summary, "has_data", False):
+    # 7. Objective autonomic biometrics (HRV EWMA + CV, sleep-validated RHR, sleep, respiration)
+    if has_live_wellness:
         risk += float(getattr(wellness_summary, "injury_risk_delta", 0.0))
         bio_readiness = float(getattr(wellness_summary, "recovery_score", 80.0)) / 100.0
-        # Blend autonomic recovery gently into readiness when no explicit manual sickness/pain override
-        if not (latest_readiness and (latest_readiness.sick or latest_readiness.soreness >= 2)):
-            readiness = round(max(0.15, min(1.0, 0.55 * readiness + 0.45 * bio_readiness)), 2)
+        if not (effective_readiness and (effective_readiness.sick or effective_readiness.soreness >= 2)):
+            # When no separate manual check-in exists, let objective biometrics drive readiness cleanly
+            if effective_readiness is None:
+                readiness = round(max(0.15, min(1.0, bio_readiness)), 2)
+            else:
+                readiness = round(max(0.15, min(1.0, 0.55 * readiness + 0.45 * bio_readiness)), 2)
 
     injury_risk = round(max(0.05, min(1.0, risk * sens_mult)), 2)
     if injury_risk >= 0.72:
@@ -503,7 +580,9 @@ def compute_fitness_snapshot(
         mech_acwr=round(mech_acwr, 2),
         recent_longest_min_21d=round(recent_longest_min_21d, 1),
         recent_longest_min_30d=round(recent_longest_min_30d, 1),
+        recent_longest_km_30d=round(recent_longest_km_30d, 2),
         chronic_weekly_min_28d=round(chronic_weekly_min_28d, 1),
+        recent_strength_24h=recent_strength_24h,
         pred_5k_sec=pred_5k,
         pred_10k_sec=pred_10k,
         pred_hm_sec=pred_hm,

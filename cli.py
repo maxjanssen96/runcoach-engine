@@ -8,6 +8,7 @@ import sys
 from datetime import date, datetime, timedelta
 
 from bot.telegram_coach import TelegramCoachBot, run_all_bots_forever
+from config import configure_logging, get_settings
 from engine.audit import run_full_audit
 from engine.calibration import compute_hr_zones, pace_zones_from_vdot
 from engine.workouts import format_workout_human
@@ -142,7 +143,7 @@ def cmd_weekly_plan(_args: argparse.Namespace) -> None:
 
 
 def cmd_simulate(_args: argparse.Namespace) -> None:
-    """Run an end-to-end 6-week realistic simulation for Runner B (Garmin Forerunner 165)."""
+    """Run an end-to-end 6-week realistic simulation for a demo athlete."""
     from tempfile import TemporaryDirectory
 
     with TemporaryDirectory() as tmp:
@@ -151,6 +152,7 @@ def cmd_simulate(_args: argparse.Namespace) -> None:
         db = Database(f"{tmp}/sim.db")
         db.seed_default_athletes()
         svc = RunCoachService(db=db)
+        sim_aid = "runner_b"
         start = date(2026, 11, 2)  # Monday
 
         runs = [
@@ -168,7 +170,7 @@ def cmd_simulate(_args: argparse.Namespace) -> None:
             svc.add_manual_activity(
                 Activity(
                     activity_id=f"sim-{day_off}",
-                    athlete_id="runner_b",
+                    athlete_id=sim_aid,
                     source="sim",
                     external_id=str(day_off),
                     start_time=datetime(d.year, d.month, d.day, 18, 0),
@@ -184,9 +186,9 @@ def cmd_simulate(_args: argparse.Namespace) -> None:
             )
 
         as_of = start + timedelta(days=28)
-        svc.set_goal("runner_b", "10k", race_date=as_of + timedelta(days=49), race_name="10K Voorjaarsloop", as_of=as_of)
+        svc.set_goal(sim_aid, "10k", race_date=as_of + timedelta(days=49), race_name="10K Voorjaarsloop", as_of=as_of)
         workouts, snap, notes = svc.recalculate_plan(
-            "runner_b", as_of=as_of, fetch_weather=False, sync_external_calendar=False, push_to_watch=False
+            sim_aid, as_of=as_of, fetch_weather=False, sync_external_calendar=False, push_to_watch=False
         )
         print("=== SIMULATIE RUNNER B (2x/week standaard, na 4 weken data, doel 10K over 7 weken) ===")
         print(
@@ -202,20 +204,22 @@ def cmd_simulate(_args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    configure_logging()
+    default_athlete = get_settings().default_athlete
     parser = argparse.ArgumentParser(description="RunCoach CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("web", help="Start web dashboard & iOS ICS server")
-    sub.add_parser("bot", help="Start interactive Telegram coach bot (powered by Antigravity)")
+    sub.add_parser("bot", help="Start interactive Telegram coach bot")
 
     p_plan = sub.add_parser("plan", help="Generate/print 14-day plan for an athlete")
-    p_plan.add_argument("athlete", nargs="?", default="runner_b")
+    p_plan.add_argument("athlete", nargs="?", default=default_athlete)
     p_plan.add_argument("--no-weather", action="store_true")
     p_plan.add_argument("--no-calendar", action="store_true")
     p_plan.add_argument("--push", action="store_true")
 
     p_ctx = sub.add_parser("context", help="Print athlete context summary for AI coaching")
-    p_ctx.add_argument("athlete", nargs="?", default="runner_b")
+    p_ctx.add_argument("athlete", nargs="?", default=default_athlete)
 
     p_sync = sub.add_parser("sync", help="Run full Strava/Intervals/Calendar sync")
     p_sync.add_argument("athlete", nargs="?", default=None)
@@ -271,7 +275,7 @@ def main() -> None:
     p_goal.add_argument("--race-date", default="")
     p_goal.add_argument("--race-name", default="")
 
-    p_pw = sub.add_parser("set-password", help="Set web login password for a user (runner_a or runner_b)")
+    p_pw = sub.add_parser("set-password", help="Set web login password for a user")
     p_pw.add_argument("username")
     p_pw.add_argument("password")
 

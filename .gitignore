@@ -1,8 +1,11 @@
 __pycache__/
 *.py[cod]
-*.db
-*.sqlite*
+*.orig
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
 .env
-config/
+config/env
 data/
 backups/

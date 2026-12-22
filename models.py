@@ -442,7 +442,9 @@ class FitnessSnapshot:
     mech_acwr: float = 0.0
     recent_longest_min_21d: float = 0.0
     recent_longest_min_30d: float = 0.0
+    recent_longest_km_30d: float = 0.0
     chronic_weekly_min_28d: float = 0.0
+    recent_strength_24h: bool = False  # WeightTraining within <=24h (neuromuscular context, Doma & Deakin 2017)
     pred_5k_sec: int = 0
     pred_10k_sec: int = 0
     pred_hm_sec: int = 0

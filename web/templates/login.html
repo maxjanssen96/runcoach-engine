@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}RunCoach — Inloggen{% endblock %}
+{% block body %}
+  <div class="login-shell">
+    <aside class="login-aside">
+      <div style="display:flex;align-items:center;gap:10px">
+        {{ icon('logo') }}
+        <div>
+          <div style="font-size:18px;font-weight:800;letter-spacing:-0.02em;color:#fff">RunCoach</div>
+          <div style="font-size:12.5px;color:#cbd5e1">Adaptive AI · Persoonlijke Hardloopcoach</div>
+        </div>
+      </div>
+      <div>
+        <h2>Adaptieve hardloopschema's op basis van jouw eigen lichaam.</h2>
+        <p>Elke week opnieuw geoptimaliseerd uit 1.780+ scenario's, met aparte bewaking voor hart-longconditie, peesbelasting en nevensport.</p>
+        <div class="login-feats">
+          <div class="login-feat"><span class="login-feat-ic">{{ icon('chart') }}</span> <span>Dual-Load model: Cardio (42d) &amp; Pezen/Impact (56d)</span></div>
+          <div class="login-feat"><span class="login-feat-ic">{{ icon('sliders') }}</span> <span>Tempo-gestuurde trainingen op Apple Watch &amp; Garmin</span></div>
+          <div class="login-feat"><span class="login-feat-ic">{{ icon('shield') }}</span> <span>100% privé op eigen server</span></div>
+        </div>
+      </div>
+      <div style="font-size:13px;color:#94a3b8">{{ host_label }}</div>
+    </aside>
+
+    <main class="login-main">
+      <div class="login-card">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:20px">
+          {{ icon('logo') }}
+          <span style="font-size:18px;font-weight:800">RunCoach</span>
+        </div>
+        <h1>Welkom terug</h1>
+        <p class="sub">Log in om jouw persoonlijke schema en conditie te bekijken.</p>
+        {% if error_msg %}
+        <div class="login-err">{{ error_msg }}</div>
+        {% endif %}
+        <form method="post" action="/login">
+          <label class="fld" for="username">Gebruikersnaam</label>
+          <input id="username" name="username" type="text" autocomplete="username" required autofocus placeholder="{{ username_placeholder }}">
+          <label class="fld" for="password">Wachtwoord</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Wachtwoord">
+          <button class="btn btn-navy btn-block" type="submit" style="margin-top:18px">Inloggen</button>
+        </form>
+        {% if quick_users %}
+        <div class="quick-users">
+          {% for uname, label in quick_users %}
+          <button type="button" class="btn btn-pill-outline btn-sm" style="flex:1" data-quick-user="{{ uname }}">{{ label }}</button>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+    </main>
+  </div>
+{% endblock %}

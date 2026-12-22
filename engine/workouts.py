@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import date
 
@@ -32,18 +33,49 @@ def _estimate_distance_m(steps: list[WorkoutStep], default_pace_sec: int) -> int
     return int(round(total_m))
 
 
-def _estimate_load(duration_sec: int, intensity_factor: float) -> float:
-    return round((duration_sec / 3600.0) * (intensity_factor ** 2) * 100.0, 1)
+def estimate_planned_cv_load(
+    duration_sec: int, intensity_factor: float, athlete: Athlete | None = None
+) -> float:
+    """Harmonized planned CV load matching metrics.py v7.0 (55% LTHR-anchored iTRIMP + 45% rTSS)."""
+    if duration_sec <= 0:
+        return 0.0
+    hrs = duration_sec / 3600.0
+    if athlete is None:
+        return round(hrs * (intensity_factor ** 2) * 100.0, 1)
+    dur_min = duration_sec / 60.0
+    hrr = max(50.0, float(athlete.hr_max - athlete.hr_rest))
+    is_f = athlete.sex.lower() == "female"
+    trimp_a = 0.86 if is_f else 0.64
+    trimp_b = 1.67 if is_f else 1.92
+    lthr_v = (
+        float(athlete.lthr)
+        if (athlete.lthr and 115 <= athlete.lthr < athlete.hr_max)
+        else float(round(athlete.hr_rest + 0.85 * hrr))
+    )
+    d_lthr = max(0.70, min(0.95, (lthr_v - athlete.hr_rest) / hrr))
+    ref = 60.0 * d_lthr * trimp_a * math.exp(trimp_b * d_lthr)
+    d_hr = max(0.50, min(0.95, intensity_factor * 0.96))
+    trimp_sc = (dur_min * d_hr * trimp_a * math.exp(trimp_b * d_hr)) * (100.0 / max(100.0, ref))
+    pz = pace_zones_from_vdot(athlete.vdot)
+    easy_pace_if = pz.threshold_fast_sec / ((pz.easy_fast_sec + pz.easy_slow_sec) / 2.0)
+    pace_if = max(0.65, min(1.08, easy_pace_if + (intensity_factor - 0.72) * 0.90))
+    rtss = hrs * (pace_if ** 3.2) * 100.0
+    return round(0.55 * trimp_sc + 0.45 * rtss, 1)
 
 
-def _estimate_mech_load(distance_m: int, duration_sec: int, easy_slow_sec: int) -> float:
+def _estimate_load(duration_sec: int, intensity_factor: float, athlete: Athlete | None = None) -> float:
+    return estimate_planned_cv_load(duration_sec, intensity_factor, athlete)
+
+
+def _estimate_mech_load(distance_m: int, duration_sec: int, easy_mid_sec: int) -> float:
+    """Cumulative tissue-damage mechanical load aligned 1-to-1 with engine/metrics.py v7.0."""
     if distance_m <= 100 or duration_sec <= 60:
         return 0.0
     dist_km = distance_m / 1000.0
-    easy_speed = 1000.0 / max(240, easy_slow_sec)
+    easy_mid_speed = 1000.0 / max(220, easy_mid_sec)
     raw_speed = distance_m / duration_sec
-    speed_ratio = max(0.75, min(1.50, raw_speed / max(1.5, easy_speed)))
-    return round(dist_km * (speed_ratio ** 1.35) * 5.2, 1)
+    speed_ratio = max(0.70, min(1.55, raw_speed / max(1.5, easy_mid_speed)))
+    return round(dist_km * (speed_ratio ** 1.65) * 5.65, 1)
 
 
 WORKOUT_META: dict[str, tuple[str, str]] = {
@@ -64,8 +96,12 @@ WORKOUT_META: dict[str, tuple[str, str]] = {
         "RPE 3–4/10 (strides: soepel snel, RPE 7/10)",
     ),
     "LONG_RUN": (
-        "Uithoudingsvermogen, glycogeen-efficiëntie & peesadaptatie",
+        "Uithoudingsvermogen, glycogeen-efficiëntie & peesadaptatie (100% aeroob Z2)",
         "RPE 3–4/10 • Gelijkmatig en ontspannen",
+    ),
+    "LONG_RUN_STEADY": (
+        "Duurbasis + vermoeidheidsresistentie met gecontroleerde Z3 Steady Finish",
+        "RPE 4 → 6/10 • Ontspannen starten, laatste 20% stevig",
     ),
     "PROGRESSION_RUN": (
         "Aerobe duurzaamheid & vermoeidheidsresistentie (negatieve split)",
@@ -127,6 +163,15 @@ def build_workout(
     quality_target_type = "hr_zone" if mode == "heart_rate" else "pace"
     recovery_target_type = "pace" if mode == "pace" else "hr_zone"
 
+    # Ergonomic watch pace bands (v7.0): generous WU (~32-37s/km), CD (~35-40s/km) & 20s Strides
+    # while preserving the broad Easy Z2 band [easy_fast_sec .. easy_slow_sec] (0.66-0.72 VDOT).
+    wu_fast = paces.easy_fast_sec + 8
+    wu_slow = paces.easy_slow_sec + 15
+    cd_fast = paces.easy_fast_sec + 10
+    cd_slow = paces.easy_slow_sec + 20
+    stride_fast = max(180, paces.repetition_sec - 10)
+    stride_slow = paces.threshold_fast_sec
+
     mins = max(15, int(round(target_minutes)))
     if max_minutes is not None:
         mins = max(10, min(mins, int(max_minutes)))
@@ -171,8 +216,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_lo + 4,
-                pace_fast_sec=paces.easy_slow_sec - 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label="Ontspannen aerobe economy",
@@ -192,8 +237,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 3,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -212,8 +257,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_lo + 3,
-                pace_fast_sec=paces.easy_slow_sec - 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label="Aerobe duurloop (Z2)",
@@ -233,8 +278,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 4,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -254,8 +299,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_lo + 3,
-                pace_fast_sec=paces.easy_slow_sec - 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label="Easy aerobe basis (Z2)",
@@ -279,8 +324,8 @@ def build_workout(
                         step_type="active",
                         duration_sec=20,
                         target_type="pace",
-                        pace_fast_sec=paces.repetition_sec,
-                        pace_slow_sec=paces.interval_fast_sec,
+                        pace_fast_sec=stride_fast,
+                        pace_slow_sec=stride_slow,
                     ),
                     WorkoutStep(
                         label="Rustig dribbelen/wandelen",
@@ -301,103 +346,109 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 4,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
         actual_m = int(round(sum(s.total_duration_sec() for s in steps) / 60.0))
         title = f"Easy + {n_strides}×20s Strides ({actual_m} min)"
 
     elif workout_type == "LONG_RUN":
-        intensity_bucket = "moderate" if mins >= 65 else "easy"
-        est_if = 0.74
+        # Pure 100% Easy Z1-Z2 Long Run (no silent Steady Finish injection — preserves honest 80/20!)
+        intensity_bucket = "easy"
+        est_if = 0.72
         wu = 5 * 60 if mins < 45 else 8 * 60
         cd = 5 * 60
-        if phase in ("build", "peak") and mins >= 65:
-            steady_sec = int(round(mins * 60 * 0.20))
-            easy_sec = max(18 * 60, mins * 60 - wu - cd - steady_sec)
-            steps = [
-                WorkoutStep(
-                    label="Rustige start",
-                    step_type="warmup",
-                    duration_sec=wu,
-                    target_type=easy_target_type,
-                    hr_low=z1_lo,
-                    hr_high=z2_lo + 4,
-                    pace_fast_sec=paces.easy_slow_sec - 5,
-                    pace_slow_sec=paces.easy_slow_sec + 10,
-                ),
-                WorkoutStep(
-                    label="Lange aerobe duurloop (Z2)",
-                    step_type="active",
-                    duration_sec=easy_sec,
-                    target_type=easy_target_type,
-                    hr_low=z2_lo,
-                    hr_high=z2_hi,
-                    pace_fast_sec=paces.easy_fast_sec,
-                    pace_slow_sec=paces.easy_slow_sec,
-                ),
-                WorkoutStep(
-                    label="Steady finish (Z3)",
-                    step_type="active",
-                    duration_sec=steady_sec,
-                    target_type=quality_target_type,
-                    hr_low=z3_lo,
-                    hr_high=z3_hi,
-                    pace_fast_sec=paces.steady_fast_sec,
-                    pace_slow_sec=paces.steady_slow_sec,
-                    notes="Gecontroleerd versnellen naar steady-tempo, niet forceren.",
-                ),
-                WorkoutStep(
-                    label="Cooling-down",
-                    step_type="cooldown",
-                    duration_sec=cd,
-                    target_type=easy_target_type,
-                    hr_low=z1_lo,
-                    hr_high=z1_hi + 5,
-                    pace_fast_sec=paces.easy_slow_sec,
-                    pace_slow_sec=paces.easy_slow_sec + 10,
-                ),
-            ]
-            actual_m = int(round(sum(s.total_duration_sec() for s in steps) / 60.0))
-            title = f"Lange Duurloop met Steady Finish ({actual_m} min)"
-        else:
-            main = max(18 * 60, mins * 60 - wu - cd)
-            steps = [
-                WorkoutStep(
-                    label="Rustige start",
-                    step_type="warmup",
-                    duration_sec=wu,
-                    target_type=easy_target_type,
-                    hr_low=z1_lo,
-                    hr_high=z2_lo + 4,
-                    pace_fast_sec=paces.easy_slow_sec - 5,
-                    pace_slow_sec=paces.easy_slow_sec + 10,
-                ),
-                WorkoutStep(
-                    label="Lange aerobe duurloop (Z2)",
-                    step_type="active",
-                    duration_sec=main,
-                    target_type=easy_target_type,
-                    hr_low=z2_lo,
-                    hr_high=z2_hi,
-                    pace_fast_sec=paces.easy_fast_sec,
-                    pace_slow_sec=paces.easy_slow_sec,
-                    notes="Blijf ontspannen op rustig easy-tempo; neem water mee bij >60 min.",
-                ),
-                WorkoutStep(
-                    label="Cooling-down",
-                    step_type="cooldown",
-                    duration_sec=cd,
-                    target_type=easy_target_type,
-                    hr_low=z1_lo,
-                    hr_high=z1_hi + 5,
-                    pace_fast_sec=paces.easy_slow_sec,
-                    pace_slow_sec=paces.easy_slow_sec + 10,
-                ),
-            ]
-            actual_m = int(round(sum(s.total_duration_sec() for s in steps) / 60.0))
-            title = f"Lange Duurloop ({actual_m} min)"
+        main = max(18 * 60, mins * 60 - wu - cd)
+        steps = [
+            WorkoutStep(
+                label="Rustige start",
+                step_type="warmup",
+                duration_sec=wu,
+                target_type=easy_target_type,
+                hr_low=z1_lo,
+                hr_high=z2_lo + 4,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
+            ),
+            WorkoutStep(
+                label="Lange aerobe duurloop (Z2)",
+                step_type="active",
+                duration_sec=main,
+                target_type=easy_target_type,
+                hr_low=z2_lo,
+                hr_high=z2_hi,
+                pace_fast_sec=paces.easy_fast_sec,
+                pace_slow_sec=paces.easy_slow_sec,
+                notes="Blijf ontspannen op rustig easy-tempo; neem water mee bij >60 min.",
+            ),
+            WorkoutStep(
+                label="Cooling-down",
+                step_type="cooldown",
+                duration_sec=cd,
+                target_type=easy_target_type,
+                hr_low=z1_lo,
+                hr_high=z1_hi + 5,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
+            ),
+        ]
+        actual_m = int(round(sum(s.total_duration_sec() for s in steps) / 60.0))
+        title = f"Lange Duurloop ({actual_m} min)"
+
+    elif workout_type == "LONG_RUN_STEADY":
+        # Explicit Moderate/Quality Long Run with 20% Z3 Steady Finish (only when explicitly chosen by optimizer!)
+        intensity_bucket = "moderate"
+        est_if = 0.77
+        wu = 5 * 60 if mins < 45 else 8 * 60
+        cd = 5 * 60
+        steady_sec = int(round(mins * 60 * 0.20))
+        easy_sec = max(18 * 60, mins * 60 - wu - cd - steady_sec)
+        steps = [
+            WorkoutStep(
+                label="Rustige start",
+                step_type="warmup",
+                duration_sec=wu,
+                target_type=easy_target_type,
+                hr_low=z1_lo,
+                hr_high=z2_lo + 4,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
+            ),
+            WorkoutStep(
+                label="Lange aerobe duurloop (Z2)",
+                step_type="active",
+                duration_sec=easy_sec,
+                target_type=easy_target_type,
+                hr_low=z2_lo,
+                hr_high=z2_hi,
+                pace_fast_sec=paces.easy_fast_sec,
+                pace_slow_sec=paces.easy_slow_sec,
+            ),
+            WorkoutStep(
+                label="Steady finish (Z3)",
+                step_type="active",
+                duration_sec=steady_sec,
+                target_type=quality_target_type,
+                hr_low=z3_lo,
+                hr_high=z3_hi,
+                pace_fast_sec=paces.steady_fast_sec,
+                pace_slow_sec=paces.steady_slow_sec,
+                notes="Gecontroleerd versnellen naar steady-tempo, niet forceren.",
+            ),
+            WorkoutStep(
+                label="Cooling-down",
+                step_type="cooldown",
+                duration_sec=cd,
+                target_type=easy_target_type,
+                hr_low=z1_lo,
+                hr_high=z1_hi + 5,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
+            ),
+        ]
+        actual_m = int(round(sum(s.total_duration_sec() for s in steps) / 60.0))
+        title = f"Lange Duurloop met Steady Finish ({actual_m} min)"
 
     elif workout_type == "PROGRESSION_RUN":
         intensity_bucket = "moderate"
@@ -416,8 +467,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_lo + 4,
-                pace_fast_sec=paces.easy_slow_sec - 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label="Rustige opbouw (Z2)",
@@ -447,8 +498,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 5,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -489,8 +540,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_hi - 3,
-                pace_fast_sec=paces.easy_fast_sec + 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label=f"{reps}× Sub-Threshold Cruise",
@@ -529,8 +580,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 5,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -568,8 +619,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_hi - 3,
-                pace_fast_sec=paces.easy_fast_sec + 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label=f"{reps}× Drempelblok",
@@ -608,8 +659,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 5,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -636,8 +687,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_hi - 3,
-                pace_fast_sec=paces.easy_fast_sec + 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label=f"{reps}× VO2max Interval",
@@ -676,8 +727,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 5,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -694,8 +745,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_hi - 4,
-                pace_fast_sec=paces.easy_fast_sec + 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label="6 min Assessment (maximaal gelijkmatig)",
@@ -732,8 +783,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z2_lo + 4,
-                pace_fast_sec=paces.easy_slow_sec - 5,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=wu_fast,
+                pace_slow_sec=wu_slow,
             ),
             WorkoutStep(
                 label="Constante economy-test (~3.2 km)",
@@ -753,8 +804,8 @@ def build_workout(
                 target_type=easy_target_type,
                 hr_low=z1_lo,
                 hr_high=z1_hi + 4,
-                pace_fast_sec=paces.easy_slow_sec,
-                pace_slow_sec=paces.easy_slow_sec + 10,
+                pace_fast_sec=cd_fast,
+                pace_slow_sec=cd_slow,
             ),
         ]
 
@@ -857,8 +908,9 @@ def build_workout(
 
     total_sec = sum(s.total_duration_sec() for s in steps)
     est_dist = _estimate_distance_m(steps, paces.easy_slow_sec)
-    est_load = _estimate_load(total_sec, est_if)
-    est_mech = _estimate_mech_load(est_dist, total_sec, paces.easy_slow_sec)
+    est_load = _estimate_load(total_sec, est_if, athlete)
+    easy_mid_sec = int(round((paces.easy_fast_sec + paces.easy_slow_sec) / 2.0))
+    est_mech = _estimate_mech_load(est_dist, total_sec, easy_mid_sec)
     purpose, rpe = WORKOUT_META.get(
         workout_type,
         ("Algemene aerobe opbouw", "RPE 3–4/10 • Ontspannen"),

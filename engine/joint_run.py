@@ -314,7 +314,7 @@ def align_joint_workout_pair(
                 )
                 solo_load = _estimate_load(solo_work_sec, 0.72) + _estimate_load(solo_cd_sec, 0.65)
                 faster_w.intensity_bucket = "easy"
-                faster_w.workout_type = "LONG_RUN" if orig_faster_type == "LONG_RUN" else "EASY_RUN"
+                faster_w.workout_type = "LONG_RUN" if orig_faster_type in ("LONG_RUN", "LONG_RUN_STEADY") else "EASY_RUN"
                 rpe_solo = "RPE 2–3/10 samen • RPE 3–4/10 solo vervolg"
 
             if solo_cd_sec > 0:

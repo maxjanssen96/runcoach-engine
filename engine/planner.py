@@ -95,6 +95,19 @@ def determine_training_phase(
             max_gap = max((run_dates[i + 1] - run_dates[i]).days for i in range(len(run_dates) - 1))
             if max_gap > 10:
                 return False
+        # Recent-deload check: suppress back-to-back deloads if the MOST RECENT week already dropped <75%
+        # of prior build weeks, or week-2 dropped <72% of week-3 (never penalize a ramping-up build block!).
+        wk_vols = []
+        for bi in range(3):
+            b_hi = d_hi - timedelta(days=7 * bi)
+            b_lo = b_hi - timedelta(days=6)
+            wk_vols.append(
+                sum((a.moving_time_sec or 0) / 60.0 for a in substantive_runs if b_lo <= a.run_date <= b_hi)
+            )
+        if max(wk_vols[1], wk_vols[2]) >= 50.0 and wk_vols[0] < max(wk_vols[1], wk_vols[2]) * 0.86:
+            return False
+        if wk_vols[2] >= 55.0 and wk_vols[1] < wk_vols[2] * 0.72 and wk_vols[0] <= wk_vols[2]:
+            return False
         # Physiological fatigue gate for imminent deload weeks: skip when clearly fresh & underloaded
         if snap is not None and 0 <= (target_date - snap.snapshot_date).days <= 10:
             if (
@@ -105,6 +118,42 @@ def determine_training_phase(
             ):
                 return False
         return True
+
+    def _rolling_deload_due() -> bool:
+        """Rolling fatigue/build-block deload trigger (replaces arbitrary calendar iso_week % 4 spam!)."""
+        if not _earned_deload():
+            return False
+        # Objective fatigue override: TSB < -14 + negative EF trend triggers recovery week immediately
+        if (
+            snap is not None
+            and 0 <= (target_date - snap.snapshot_date).days <= 10
+            and snap.tsb < -14.0
+            and snap.efficiency_trend_pct < -3.0
+        ):
+            return True
+        if activities is None:
+            return (target_date.isocalendar().week % 4) == 0
+        # Require 3 consecutive active build weeks (each with >=1 substantive run) ending before target_date
+        d_hi = target_date - timedelta(days=3)
+        wk_mins_3: list[float] = []
+        for bi in range(3):
+            b_hi = d_hi - timedelta(days=7 * bi)
+            b_lo = b_hi - timedelta(days=6)
+            m_b = sum(
+                (a.moving_time_sec or 0) / 60.0
+                for a in activities
+                if b_lo <= a.run_date <= b_hi
+                and a.sport_type.lower() in ("run", "trailrun", "virtualrun", "treadmill")
+                and (a.moving_time_sec or 0) >= 18 * 60
+            )
+            wk_mins_3.append(m_b)
+        if not all(m >= 20.0 for m in wk_mins_3):
+            return False
+        # Trigger on natural 4th-week cadence OR when genuine overreaching fatigue accumulates
+        if snap is not None and 0 <= (target_date - snap.snapshot_date).days <= 10:
+            if snap.tsb <= -15.0 or (snap.tsb <= -12.0 and snap.acwr >= 1.30):
+                return True
+        return (target_date.isocalendar().week % 4) == 0
 
     if goal.race_date:
         days_to_race = (goal.race_date - target_date).days
@@ -128,12 +177,11 @@ def determine_training_phase(
                 return ("deload", deload_mult)
             return ("build", 1.0)
         if days_to_race > 84:
-            if (target_date.isocalendar().week % 4) == 0 and _earned_deload():
+            if _rolling_deload_due():
                 return ("deload", deload_mult)
             return ("base", 0.96)
 
-    iso_week = target_date.isocalendar().week
-    if iso_week % 4 == 0 and _earned_deload():
+    if _rolling_deload_due():
         return ("deload", deload_mult)
     return ("base" if athlete.vdot < 35 else "build", 1.0)
 
@@ -158,7 +206,8 @@ def _compute_weekly_target_minutes(
     prefs = athlete.preferences
     match_ctl_eq = estimate_weekly_match_ctl_contribution(prefs.external_sport)
     running_ctl = max(0.0, snap.ctl - match_ctl_eq)
-    ctl_implied_min = max(60.0, running_ctl * 7.6)
+    # Harmonized with metabolic rTSS (p=3.2): ~50-52 CV units/hr easy => 1 running CTL ≈ 8.3 easy min/wk
+    ctl_implied_min = max(60.0, running_ctl * 8.3)
 
     recent_avg = (
         (snap.weekly_minutes_7d + snap.prev_weekly_minutes_7d) / 2.0
@@ -298,13 +347,18 @@ def _compose_workout_reasoning(
     elif wtype == "LONG_RUN":
         if phase == "deload":
             parts.append(
-                f"Ingekorte lange duurloop op {wd_nl} in je deload-week (-20%) zodat hart, spieren en pezen supercompenseren."
+                f"Ingekorte lange duurloop op {wd_nl} in je deload-week (-15%) zodat hart, spieren en pezen supercompenseren."
             )
         else:
             parts.append(
-                f"Geoptimaliseerde lange duurloop op {wd_nl} ({phase}-fase, duurzaamheidsindex {int(twin.durability_index*100)}%), "
-                f"veilig binnen je 21-daagse pees-guardrail."
+                f"Pure aerobe lange duurloop (100% Z2) op {wd_nl} ({phase}-fase, duurzaamheidsindex {int(twin.durability_index*100)}%), "
+                f"veilig binnen je 30-daagse pees-guardrail."
             )
+    elif wtype == "LONG_RUN_STEADY":
+        parts.append(
+            f"Lange duurloop met gecontroleerde Z3 Steady Finish op {wd_nl} ({phase}-fase, duurzaamheid {int(twin.durability_index*100)}%): "
+            f"bouwt vermoeidheidsresistentie op zonder de 80/20-balans ({report.best_score.easy_pct:.0f}% easy) te verstoren."
+        )
     elif wtype == "PROGRESSION_RUN":
         parts.append(
             f"Progressieloop op {wd_nl}: traint vermoeidheidsresistentie met gecontroleerde opbouw (80/20-balans {report.best_score.easy_pct:.0f}% easy)."
@@ -370,7 +424,7 @@ def _compose_workout_reasoning(
             parts.append(f"Lichte herstelprikkel 24 uur na je {post_24} min voetbalwedstrijd.")
         elif post_48 >= 60 and wtype in ("RECOVERY_RUN", "ECONOMY_RUN", "EASY_RUN"):
             parts.append("Rustige aerobe loop 48 uur na je voetbalwedstrijd — houdt je benen soepel terwijl je hamstrings verder herstellen.")
-        elif (post_72 >= 60 or post_96 >= 60) and wtype in ("SUB_THRESHOLD_CRUISE", "PROGRESSION_RUN", "LONG_RUN", "STRIDES_EASY"):
+        elif (post_72 >= 60 or post_96 >= 60) and wtype in ("SUB_THRESHOLD_CRUISE", "PROGRESSION_RUN", "LONG_RUN", "LONG_RUN_STEADY", "STRIDES_EASY"):
             parts.append("Gepland in het optimale herstelvenster (72–120 uur na je voetbalwedstrijd en ruim vóór de volgende).")
         elif was_cancelled:
             parts.append("Omdat je wedstrijd op deze dag is uitgezet, benut het schema deze dag optimaal voor je loopopbouw.")
@@ -480,10 +534,17 @@ def generate_adaptive_plan(
     )
     build_step = 0
     resumed_match_step = 0
+    deload_scheduled_in_horizon = False
 
     for wi, wdays in enumerate(weeks):
         race_in_week = bool(prefs.goal.race_date and prefs.goal.race_date in wdays)
         phase, phase_mult = determine_training_phase(athlete, wdays[3], activities=activities, snap=snap)
+        # Never schedule two deload weeks back-to-back inside a 21-day horizon!
+        if phase == "deload":
+            if deload_scheduled_in_horizon:
+                phase, phase_mult = ("base" if athlete.vdot < 35 else "build", 1.0)
+            else:
+                deload_scheduled_in_horizon = True
         week_phases.append((phase, phase_mult))
 
         tgt_runs = prefs.runs_per_week
@@ -498,6 +559,16 @@ def generate_adaptive_plan(
         week_match_min = sum(get_match_minutes_for_date(prefs, d) for d in wdays)
         if week_match_min >= 135:
             tgt_runs = max(prefs.min_runs_per_week, tgt_runs - 1)
+        # Post-break restart during active football season (Max 2024-2026 forensic fix):
+        # When restarting after >=14d off running while football already fills ~0.88 ACWR, plan 1 clean 28-32m
+        # mid-week run in week 0 (and week 1 if week 0 starts Thu-Sun after >=21d off) rather than MD+1 micro-runs.
+        if (
+            (wi == 0 or (wi == 1 and snap.days_since_last_run >= 21 and as_of.weekday() >= 3))
+            and snap.days_since_last_run >= 14
+            and week_match_min >= 75
+            and prefs.runs_per_week <= 2
+        ):
+            tgt_runs = max(prefs.min_runs_per_week, 1)
         # In a partial current week (e.g. starting Fri), never cram back-to-back runs into remaining open days for <=4x/wk runners
         if wi == 0:
             done_w0 = sum(1 for d in wdays if d <= as_of and d in completed_dates)

@@ -39,7 +39,11 @@ _CACHED_STREAM_KEYS = (
     "decoupling_pct",
     "cadence_lock_pct",
     "cadence_locked",
+    "cadence_lock_algo_v",
+    "cadence_lock_events",
     "clean_avg_hr",
+    "average_weather_temp",
+    "average_weather_dewpoint",
     "norm_speed_mps",
     "gap_applied",
     "minetti_gap_mult",
@@ -229,7 +233,9 @@ def analyze_run_streams(
         compute_biomech_and_grade,
         compute_stream_physiology,
         compute_submax_hrr60,
+        detect_cadence_lock_stream,
         evaluate_workout_step_execution,
+        minetti_cost_ratio,
     )
     raw_v, has_dist = _derive_raw_velocities(times[:n], velocities[:n], distances)
     eff_v: list[float] = (
@@ -238,85 +244,34 @@ def analyze_run_streams(
         else velocities[:n]
     )
 
-    # 0. Optical wrist HR Cadence-Lock Detection & Filtering (30s co-tracking + step-jump signature)
-    # Distinguishes true sensor lock (HR pinned to CAD with low std(HR-CAD) or sudden unphysiologic jump)
-    # from genuine high-intensity threshold/race runs where HR merely crosses through cadence transiently.
+    # 0. Multi-evidence Optical PPG Cadence-Lock Detection & Filtering (v2)
+    # Uses zero-lag velocity, bi-directional lock-in/unlock transitions, Daniels/intra-run
+    # expected-HR residuals, gradual cardiac-drift guard, inter-lock bridging & +-10s dilation.
     m = min(n, len(heartrates))
     filtered_hrs: list[float] = list(heartrates[:m])
+    lock_pct = 0.0
     if cadences and m >= 60:
         mc = min(m, len(cadences))
-        raw_cads = [float(cadences[i] or 0.0) for i in range(mc) if float(cadences[i] or 0.0) > 40.0]
-        if raw_cads:
-            med_cad = sorted(raw_cads)[len(raw_cads) // 2]
-            cad_mult = 2.0 if med_cad < 120.0 else 1.0
-            locked_mask = [False] * m
-            active_flags = [False] * m
-
-            for i in range(mc):
-                v = float(velocities[i] or 0.0)
-                hr = float(heartrates[i] or 0.0)
-                cad = float(cadences[i] or 0.0) * cad_mult
-                if v >= 1.4 and 95.0 <= hr <= 220.0 and 140.0 <= cad <= 210.0:
-                    active_flags[i] = True
-
-            # Windowed co-tracking detector (30-sample windows, stride 10)
-            win = 30
-            step = 10
-            for start in range(0, max(1, mc - win + 1), step):
-                end = min(mc, start + win)
-                diffs: list[float] = []
-                abs_diffs: list[float] = []
-                hrs_w: list[float] = []
-                for idx in range(start, end):
-                    if active_flags[idx]:
-                        hr_i = float(heartrates[idx] or 0.0)
-                        cad_i = float(cadences[idx] or 0.0) * cad_mult
-                        d_i = hr_i - cad_i
-                        diffs.append(d_i)
-                        abs_diffs.append(abs(d_i))
-                        hrs_w.append(hr_i)
-                if len(diffs) >= 18:
-                    mean_hr_w = sum(hrs_w) / len(hrs_w)
-                    mean_abs_d = sum(abs_diffs) / len(abs_diffs)
-                    mean_d = sum(diffs) / len(diffs)
-                    var_d = sum((x - mean_d) ** 2 for x in diffs) / len(diffs)
-                    std_d = var_d ** 0.5
-                    # True optical cadence lock: HR >= 150, tightly pinned to CAD (mean |HR-CAD| <= 4.5, std <= 3.5)
-                    if mean_hr_w >= 150.0 and mean_abs_d <= 4.5 and std_d <= 3.5:
-                        for idx in range(start, end):
-                            if active_flags[idx]:
-                                locked_mask[idx] = True
-
-            # Unphysiologic step-jump detector: HR jumps >= +14 bpm within 15s while pace stays flat & lands on CAD
-            for i in range(15, mc):
-                if active_flags[i] and active_flags[i - 15]:
-                    hr_jump = float(heartrates[i] or 0.0) - float(heartrates[i - 15] or 0.0)
-                    v_jump = float(velocities[i] or 0.0) - float(velocities[i - 15] or 0.0)
-                    cad_now = float(cadences[i] or 0.0) * cad_mult
-                    if hr_jump >= 14.0 and v_jump < 0.20 and abs(float(heartrates[i] or 0.0) - cad_now) <= 5.0:
-                        for j in range(i, min(mc, i + 30)):
-                            if active_flags[j] and abs(float(heartrates[j] or 0.0) - float(cadences[j] or 0.0) * cad_mult) <= 5.5:
-                                locked_mask[j] = True
-
-            active_cnt = sum(1 for f in active_flags if f)
-            locked_cnt = sum(1 for f in locked_mask if f)
-            clean_hr_vals = [
-                float(heartrates[i] or 0.0)
-                for i in range(mc)
-                if active_flags[i] and not locked_mask[i]
-            ]
-            if active_cnt >= 60:
-                lock_pct = round(100.0 * locked_cnt / active_cnt, 1)
-                out["cadence_lock_pct"] = lock_pct
-                if lock_pct >= 20.0:
-                    # Mask cadence-locked seconds out of HR stream so decoupling & steady-state stay clean
-                    for i in range(mc):
-                        if locked_mask[i]:
-                            filtered_hrs[i] = 0.0
-                if lock_pct >= 35.0:
-                    out["cadence_locked"] = 1.0
-                if len(clean_hr_vals) >= max(60, int(active_cnt * 0.35)):
-                    out["clean_avg_hr"] = round(sum(clean_hr_vals) / len(clean_hr_vals), 1)
+        cl = detect_cadence_lock_stream(
+            times[:mc], eff_v[:mc], heartrates[:mc], cadences[:mc], athlete=athlete
+        )
+        active_cnt = sum(1 for f in cl["active_flags"] if f)
+        if active_cnt >= 60:
+            lock_pct = float(cl["cadence_lock_pct"])
+            out["cadence_lock_pct"] = lock_pct
+            out["cadence_lock_algo_v"] = 2
+            if cl["lock_events"]:
+                out["cadence_lock_events"] = cl["lock_events"]
+            if lock_pct >= 5.0:
+                # Mask verified cadence-locked & cold-start artifact seconds out of HR stream
+                locked_mask = cl["locked_mask"]
+                for i in range(mc):
+                    if locked_mask[i]:
+                        filtered_hrs[i] = 0.0
+            if cl["cadence_locked"]:
+                out["cadence_locked"] = 1.0
+            if cl["clean_avg_hr"] is not None:
+                out["clean_avg_hr"] = cl["clean_avg_hr"]
 
     # 1. Sliding-window peak 6-minute (360s) average velocity (m/s)
     best_6m = 0.0
@@ -342,9 +297,22 @@ def analyze_run_streams(
     if 1.8 <= best_6m <= 6.5:
         out["peak_6min_mps"] = round(best_6m, 3)
 
-    # 2. Intra-run Pa:Hr Aerobic Decoupling (runs >= 25 min with clean HR stream)
+    # 2. Intra-run Pa:Hr Aerobic Decoupling (runs >= 25 min, steady pace |Δv|<=8%, Minetti GAP when available)
     total_dur = (times[m - 1] - times[0]) if m >= 2 else 0.0
     if m >= 300 and total_dur >= 1500.0:
+        # Build GAP-adjusted velocity for decoupling when altitude + distance are available
+        dec_v = list(eff_v[:m])
+        if has_dist and distances is not None and altitudes is not None and len(altitudes) >= m:
+            lo_g = 0
+            for i in range(1, m):
+                di = float(distances[i] or 0.0)
+                while lo_g < i and (di - float(distances[lo_g] or 0.0)) > 30.0:
+                    lo_g += 1
+                dd = di - float(distances[lo_g] or 0.0)
+                if dd >= 25.0 and altitudes[i] is not None and altitudes[lo_g] is not None:
+                    gr = (float(altitudes[i]) - float(altitudes[lo_g])) / dd
+                    if -0.35 <= gr <= 0.35 and abs(gr) >= 0.02:
+                        dec_v[i] = eff_v[i] * minetti_cost_ratio(gr)
         t_start = times[0] + 600.0  # exclude 10m warmup
         t_mid = t_start + (times[m - 1] - t_start) / 2.0
         v1, hr1, v2, hr2 = [], [], [], []
@@ -352,7 +320,7 @@ def analyze_run_streams(
             t = times[i]
             if t < t_start:
                 continue
-            v = float(eff_v[i] or 0.0)
+            v = float(dec_v[i] or 0.0)
             hr = float(filtered_hrs[i] or 0.0)
             if 1.2 <= v <= 7.0 and 90.0 <= hr <= 220.0:
                 if t <= t_mid:
@@ -362,15 +330,19 @@ def analyze_run_streams(
                     v2.append(v)
                     hr2.append(hr)
         if len(v1) >= 60 and len(v2) >= 60:
-            ef1 = (sum(v1) / len(v1)) / (sum(hr1) / len(hr1))
-            ef2 = (sum(v2) / len(v2)) / (sum(hr2) / len(hr2))
-            if ef1 > 0:
-                decoupling = ((ef1 - ef2) / ef1) * 100.0
-                if -15.0 <= decoupling <= 30.0:
-                    out["decoupling_pct"] = round(decoupling, 2)
+            mv1 = sum(v1) / len(v1)
+            mv2 = sum(v2) / len(v2)
+            # Only report aerobic decoupling on reasonably steady runs (reject major pace shifts > 11%)
+            if mv1 > 0.5 and abs(mv2 - mv1) / mv1 <= 0.11:
+                ef1 = mv1 / (sum(hr1) / len(hr1))
+                ef2 = mv2 / (sum(hr2) / len(hr2))
+                if ef1 > 0:
+                    decoupling = ((ef1 - ef2) / ef1) * 100.0
+                    if -15.0 <= decoupling <= 30.0:
+                        out["decoupling_pct"] = round(decoupling, 2)
 
     # 3. Clean intra-run steady-state block for submaximal VDOT calibration (WU/CD/rest/cadence-lock-free!)
-    if m >= 180 and total_dur >= 900.0:
+    if m >= 180 and total_dur >= 900.0 and not (out.get("cadence_locked") and lock_pct >= 55.0):
         steady = None
         if total_dur >= 1440.0:
             steady = _find_best_steady_block(
@@ -403,7 +375,13 @@ def analyze_run_streams(
     if athlete is not None:
         out.update(
             compute_stream_physiology(
-                times, velocities, filtered_hrs, athlete, distances=distances, altitudes=altitudes
+                times,
+                velocities,
+                filtered_hrs,
+                athlete,
+                distances=distances,
+                altitudes=altitudes,
+                cadence_locked=bool(out.get("cadence_locked")),
             )
         )
 
@@ -420,8 +398,10 @@ def analyze_run_streams(
         )
     )
 
-    # 4c. Passive Lamberts HRR60 logging after structured intervals (>=60s work + >=60s recovery)
-    out.update(compute_submax_hrr60(times, filtered_hrs, watch_intervals=watch_intervals))
+    # 4c. Passive Lamberts HRR60 logging after verified work->recovery intervals (>=60s + speed drop)
+    out.update(
+        compute_submax_hrr60(times, filtered_hrs, watch_intervals=watch_intervals, velocities=eff_v)
+    )
 
     # 5. Step-by-step PlannedWorkout execution alignment (sub-paces, time-in-target & per-block HR)
     if planned_workout is not None and planned_workout.steps:
@@ -605,11 +585,13 @@ class IntervalsClient:
         rows = resp.json() or []
 
         # Build local stream-metrics cache so we don't re-fetch /streams.json for already-analyzed runs
+        # Auto-refresh runs that were previously analyzed by the legacy v1 cadence-lock detector.
         cached_streams_by_ext: dict[str, dict] = {}
         for ex in self.db.list_activities(athlete.athlete_id, since=oldest_date - timedelta(days=2)):
             if ex.source == "intervals" and ex.external_id and isinstance(ex.raw_json, dict):
                 if any(k in ex.raw_json for k in _CACHED_STREAM_KEYS):
-                    cached_streams_by_ext[ex.external_id] = ex.raw_json
+                    if "cadence_lock_pct" not in ex.raw_json or ex.raw_json.get("cadence_lock_algo_v") == 2:
+                        cached_streams_by_ext[ex.external_id] = ex.raw_json
 
         newly_added: list[Activity] = []
         for raw in rows:
@@ -690,6 +672,22 @@ class IntervalsClient:
                     if stream_metrics:
                         act.raw_json.update(stream_metrics)
                     act.raw_json["_streams_checked"] = True
+                # Enrich missing weather (e.g. Apple Watch / Intervals Companion) via Open-Meteo Archive
+                if (
+                    act.raw_json.get("average_weather_temp") is None
+                    and athlete.weather_lat
+                    and athlete.weather_lon
+                    and (date.today() - act.run_date).days <= 365
+                ):
+                    from integrations.weather import fetch_historical_weather
+
+                    hist_t, hist_dew = fetch_historical_weather(
+                        athlete.weather_lat, athlete.weather_lon, act.start_time
+                    )
+                    if hist_t is not None:
+                        act.raw_json["average_weather_temp"] = hist_t
+                    if hist_dew is not None:
+                        act.raw_json["average_weather_dewpoint"] = hist_dew
             compute_activity_loads(act, athlete)
             if self.db.upsert_activity(act):
                 newly_added.append(act)

@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}RunCoach — {{ athlete.name }}{% endblock %}
+{% block body %}
+  <!-- Authentic 2026 TrainAsONE Light/Charcoal Top Header with Orange Pill Nav -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/?athlete={{ athlete.athlete_id }}">
+        {{ icon('logo') }}
+        <span>RunCoach</span>
+      </a>
+
+      <nav class="top-nav" aria-label="Hoofdnavigatie">
+        <button class="top-nav-btn {{ 'active' if active_tab == 'plan' else '' }}" data-view-target="plan" type="button">{{ icon('overview') }} Dashboard</button>
+        <button class="top-nav-btn {{ 'active' if active_tab == 'schedule' else '' }}" data-view-target="schedule" type="button">{{ icon('calendar') }} Kalender</button>
+        <button class="top-nav-btn {{ 'active' if active_tab == 'analytics' else '' }}" data-view-target="analytics" type="button">{{ icon('chart') }} Grafieken</button>
+        <button class="top-nav-btn {{ 'active' if active_tab == 'recovery' else '' }}" data-view-target="recovery" type="button">{{ icon('activity') }} Historie</button>
+        <button class="top-nav-btn {{ 'active' if active_tab == 'notifications' else '' }}" data-view-target="notifications" data-athlete-id="{{ athlete.athlete_id }}" type="button">{{ icon('coach_ai') }} Coach{% if unread_notifs > 0 %}<span class="notif-badge" id="notif-badge" style="display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:#ef4444;color:#fff;font-size:10px;font-weight:700;margin-left:4px">{{ unread_notifs }}</span>{% endif %}</button>
+        <button class="top-nav-btn {{ 'active' if active_tab == 'settings' else '' }}" data-view-target="settings" type="button">{{ icon('settings') }} Instellingen</button>
+      </nav>
+
+      <div class="topbar-right">
+        {% if athletes|length > 1 %}
+        <div class="ath-switch">
+          {% for a in athletes %}
+          <a class="ath-sw-link {{ 'active' if a.athlete_id == athlete.athlete_id else '' }}" href="/?athlete={{ a.athlete_id }}">{{ a.name }}</a>
+          {% endfor %}
+        </div>
+        {% endif %}
+        <button type="button" class="nav-icon-btn sq mobile-only-btn" data-view-target="notifications" data-athlete-id="{{ athlete.athlete_id }}" title="AI Coach &amp; Meldingen">{{ icon('coach_ai') }}{% if unread_notifs > 0 %}<span class="notif-badge" style="display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:#ef4444;color:#fff;font-size:10px;font-weight:700;margin-left:4px">{{ unread_notifs }}</span>{% endif %}</button>
+        <button type="button" class="nav-icon-btn sq mobile-only-btn" data-view-target="settings" title="Instellingen">{{ icon('settings') }}</button>
+        <button type="button" class="nav-icon-btn desktop-only-btn" data-toggle-theme title="Wissel licht/donker thema">
+          {{ icon('moon') }} <span class="theme-lbl-txt" data-theme-label>Donker</span>
+        </button>
+        <form method="post" action="/logout" class="desktop-only-btn" style="margin:0">
+          <button class="nav-icon-btn sq" type="submit" title="Uitloggen ({{ session_user.username }})">{{ icon('logout') }}</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <!-- Crisp TAO Sub-Header Ribbon -->
+  <div class="subbar">
+    <div class="subbar-inner">
+      <div class="subbar-left">
+        <h1 id="page-title" class="page-h1">{{ view_title }}</h1>
+        <div class="context-meta">
+          <span>{{ athlete.name }}</span>
+          <span>·</span>
+          <span>{{ icon('watch') }} {{ athlete.watch_model }}</span>
+          <span>·</span>
+          {{ watch_pill_html|safe }}
+        </div>
+      </div>
+
+      <div class="context-actions">
+        <form method="post" action="/actions/recalc" style="margin:0">
+          <input type="hidden" name="athlete_id" value="{{ athlete.athlete_id }}">
+          <button class="btn btn-pill-outline btn-sm" type="submit">{{ icon('refresh') }} Herbereken</button>
+        </form>
+        <form method="post" action="/actions/sync" style="margin:0">
+          <input type="hidden" name="athlete_id" value="{{ athlete.athlete_id }}">
+          <button class="btn btn-navy btn-sm" type="submit">{{ icon('cloud') }} Sync nu</button>
+        </form>
+        {% if can_push %}
+        <form method="post" action="/actions/toggle_shadow" style="margin:0">
+          <input type="hidden" name="athlete_id" value="{{ athlete.athlete_id }}">
+          <button class="btn btn-subtle btn-sm" type="submit">{{ 'Zet Live' if athlete.shadow_mode else 'Zet Shadow' }}</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Workspace -->
+  <main class="page-wrap">
+    {% if flash_msg %}
+    <div class="flash">{{ icon('check') }} <span>{{ flash_msg }}</span></div>
+    {% endif %}
+
+    {% if show_push_banner %}
+    <div id="push-once-banner" class="push-once-banner" style="display:none" data-athlete-id="{{ athlete.athlete_id }}" data-vapid-key="{{ vapid_public_key }}">
+      <div class="push-once-text">
+        <strong>{{ icon('bell') }} Pushmeldingen aanzetten?</strong>
+        <span>Ontvang je ochtend-reminder en uitslag direct via deze app (Telegram-meldingen gaan dan automatisch uit).</span>
+      </div>
+      <div class="push-once-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-banner-enable-push">Aanzetten</button>
+        <button type="button" class="btn btn-subtle btn-sm" id="btn-banner-dismiss-push">Niet nu</button>
+      </div>
+    </div>
+    {% endif %}
+
+    <section id="view-plan" class="view {{ 'active' if active_tab == 'plan' else '' }}">{{ overview_html|safe }}</section>
+    <section id="view-schedule" class="view {{ 'active' if active_tab == 'schedule' else '' }}">{{ planning_html|safe }}</section>
+    <section id="view-analytics" class="view {{ 'active' if active_tab == 'analytics' else '' }}">{{ analytics_html|safe }}</section>
+    <section id="view-recovery" class="view {{ 'active' if active_tab == 'recovery' else '' }}">{{ training_log_html|safe }}</section>
+    <section id="view-notifications" class="view {{ 'active' if active_tab == 'notifications' else '' }}">{{ notifications_html|safe }}</section>
+    <section id="view-settings" class="view {{ 'active' if active_tab == 'settings' else '' }}">{{ settings_html|safe }}</section>
+  </main>
+
+  <!-- Slide-Over Day & Workout Sheet -->
+  <div id="sheet-backdrop" class="sheet-backdrop"></div>
+  <aside id="workout-sheet" class="sheet" aria-label="Trainingsdetails">
+    <div class="sheet-head">
+      <h2 id="sheet-title" style="margin:0;font-size:17px;font-weight:800">Trainingsdetails</h2>
+      <button type="button" class="nav-icon-btn sq" data-close-sheet title="Sluiten">{{ icon('x') }}</button>
+    </div>
+    <div id="sheet-body" class="sheet-body"></div>
+  </aside>
+  {{ sheet_templates_html|safe }}
+
+  <!-- Authentic TrainAsONE Mobile Bottom Bar -->
+  <nav class="mobile-nav" aria-label="Mobiele navigatie">
+    <button class="m-nav-btn {{ 'active' if active_tab == 'plan' else '' }}" data-view-target="plan" type="button"><span class="m-pill">{{ icon('overview') }}</span><span>Home</span></button>
+    <button class="m-nav-btn {{ 'active' if active_tab == 'schedule' else '' }}" data-view-target="schedule" type="button"><span class="m-pill">{{ icon('calendar') }}</span><span>Kalender</span></button>
+    <form method="post" action="/actions/recalc" class="m-center-form">
+      <input type="hidden" name="athlete_id" value="{{ athlete.athlete_id }}">
+      <button class="m-center-fab" type="submit" title="Schema herberekenen">{{ icon('refresh') }}</button>
+    </form>
+    <button class="m-nav-btn {{ 'active' if active_tab == 'recovery' else '' }}" data-view-target="recovery" type="button"><span class="m-pill">{{ icon('activity') }}</span><span>Historie</span></button>
+    <button class="m-nav-btn {{ 'active' if active_tab == 'analytics' else '' }}" data-view-target="analytics" type="button"><span class="m-pill">{{ icon('chart') }}</span><span>Grafieken</span></button>
+  </nav>
+
+  <div id="toast" class="toast"></div>
+{% endblock %}

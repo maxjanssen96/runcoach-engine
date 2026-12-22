@@ -28,6 +28,7 @@ from typing import Any
 
 from engine.calibration import pace_zones_from_vdot
 from engine.digital_twin import DigitalTwinProfile
+from engine.workouts import estimate_planned_cv_load
 from engine.external_sport import (
     build_match_schedule_map,
     estimate_match_loads,
@@ -47,13 +48,16 @@ from models import (
 )
 
 
+LONG_RUN_TYPES = ("LONG_RUN", "LONG_RUN_STEADY")
+
 # Actual physiological easy-time fraction per workout type (Seiler time-in-zone: WU + easy + recovery jogs + CD)
 EASY_TIME_FRACTION: dict[str, float] = {
     "RECOVERY_RUN": 1.00,
     "ECONOMY_RUN": 1.00,
     "EASY_RUN": 1.00,
     "STRIDES_EASY": 0.92,          # ~92% easy aerobic + 4-6×20s neuromuscular strides
-    "LONG_RUN": 0.98,
+    "LONG_RUN": 1.00,              # Pure 100% Easy Z1-Z2 Long Run (no silent Steady Finish!)
+    "LONG_RUN_STEADY": 0.80,       # Explicit Long Run with 20% Z3 Steady Finish
     "PROGRESSION_RUN": 0.65,       # WU + easy base + progressive finish + CD
     "SUB_THRESHOLD_CRUISE": 0.56,  # WU + recovery jogs + CD (~44% sub-threshold cruise)
     "THRESHOLD_INTERVALS": 0.60,   # WU + recovery jogs + CD (~40% threshold)
@@ -63,22 +67,22 @@ EASY_TIME_FRACTION: dict[str, float] = {
     "RACE": 0.10,
 }
 
-# Fast physiological load coefficients per workout type (aligned 1-to-1 with whole-workout steps in workouts.py & metrics.py)
-# Uses whole-session RMS intensity_factor & mean speed_ratio (accounting for WU, recovery jogs & CD!)
-# (intensity_factor, speed_ratio_vs_easy, is_quality_hard, is_easy_bucket, min_dur, max_dur)
+# Fast physiological load coefficients per workout type (aligned 1-to-1 with workouts.py & metrics.py v7.0)
+# (intensity_factor, speed_ratio_vs_easy_mid, is_quality_hard, is_easy_bucket, min_dur, max_dur)
 TYPE_SPECS: dict[str, tuple[float, float, bool, bool, int, int]] = {
-    "RECOVERY_RUN": (0.64, 0.94, False, True, 15, 32),
-    "ECONOMY_RUN": (0.69, 0.98, False, True, 15, 32),
-    "EASY_RUN": (0.72, 1.01, False, True, 28, 65),
-    "STRIDES_EASY": (0.74, 1.03, False, True, 18, 58),      # Scales cleanly down to 18-20m on time-capped days (Barnes & Kilding 2015)
-    "LONG_RUN": (0.74, 1.02, False, True, 33, 130),
-    "PROGRESSION_RUN": (0.76, 1.06, True, False, 20, 62),   # Scales cleanly to 20m (11m aerobic build + 6m Z3 steady + 3m CD) on capped days
-    "SUB_THRESHOLD_CRUISE": (0.77, 1.08, True, False, 28, 62),
-    "THRESHOLD_INTERVALS": (0.79, 1.10, True, False, 32, 64),
-    "VO2MAX_INTERVALS": (0.81, 1.12, True, False, 30, 58),
-    "ASSESSMENT_6MIN": (0.79, 1.09, True, False, 26, 26),
-    "ASSESSMENT_ECONOMY": (0.76, 1.06, True, False, 32, 38),
-    "RACE": (0.94, 1.26, True, False, 20, 260),
+    "RECOVERY_RUN": (0.64, 0.92, False, True, 15, 32),
+    "ECONOMY_RUN": (0.69, 0.96, False, True, 15, 32),
+    "EASY_RUN": (0.72, 1.00, False, True, 28, 65),
+    "STRIDES_EASY": (0.74, 1.02, False, True, 18, 58),
+    "LONG_RUN": (0.72, 1.00, False, True, 33, 130),
+    "LONG_RUN_STEADY": (0.77, 1.04, True, False, 55, 130),
+    "PROGRESSION_RUN": (0.76, 1.05, True, False, 20, 62),
+    "SUB_THRESHOLD_CRUISE": (0.77, 1.07, True, False, 28, 62),
+    "THRESHOLD_INTERVALS": (0.79, 1.09, True, False, 32, 64),
+    "VO2MAX_INTERVALS": (0.81, 1.11, True, False, 30, 58),
+    "ASSESSMENT_6MIN": (0.79, 1.08, True, False, 26, 26),
+    "ASSESSMENT_ECONOMY": (0.76, 1.05, True, False, 32, 38),
+    "RACE": (0.94, 1.24, True, False, 20, 260),
 }
 
 
@@ -144,12 +148,20 @@ def _wd(d: date) -> str:
     return WEEKDAY_CODES[d.weekday()]
 
 
-def _fast_loads(wtype: str, minutes: int, easy_speed_m_min: float) -> tuple[float, float]:
-    """Fast deterministic approximation of (cv_load, mech_load) for inner optimizer loop."""
+def _fast_loads(
+    wtype: str,
+    minutes: int,
+    easy_speed_m_min: float,
+    cv_rates: dict[str, float] | None = None,
+) -> tuple[float, float]:
+    """Fast deterministic approximation of (cv_load, mech_load) aligned 1-to-1 with metrics.py v7.0."""
     if_val, spd_ratio, _, _, _, _ = TYPE_SPECS[wtype]
-    cv_load = (minutes / 60.0) * (if_val ** 2) * 100.0
+    if cv_rates and wtype in cv_rates:
+        cv_load = minutes * cv_rates[wtype]
+    else:
+        cv_load = (minutes / 60.0) * (if_val ** 2) * 100.0
     dist_km = (minutes * easy_speed_m_min * spd_ratio) / 1000.0
-    mech_load = dist_km * (spd_ratio ** 1.35) * 5.2
+    mech_load = dist_km * (spd_ratio ** 1.65) * 5.65
     return (cv_load, mech_load)
 
 
@@ -206,7 +218,12 @@ class TrajectoryOptimizer:
         self.joint_is_faster = joint_is_faster
 
         paces = pace_zones_from_vdot(athlete.vdot)
-        self.easy_speed_m_min = 1000.0 / (paces.easy_slow_sec / 60.0)
+        easy_mid_sec = (paces.easy_fast_sec + paces.easy_slow_sec) / 2.0
+        self.easy_speed_m_min = 1000.0 / (easy_mid_sec / 60.0)
+        self.cv_rate_per_min: dict[str, float] = {
+            wt: estimate_planned_cv_load(3600, spec[0], athlete) / 60.0
+            for wt, spec in TYPE_SPECS.items()
+        }
         self.all_days = [
             as_of + timedelta(days=i) for i in range((end_date - as_of).days + 1)
         ]
@@ -401,6 +418,11 @@ class TrajectoryOptimizer:
         nielsen_mult = 1.07 if self.prefs.injury_sensitivity == "conservative" else 1.10
         nielsen_abs = 5.5 if self.prefs.injury_sensitivity == "conservative" else 7.5
         safe_cap = int(math.floor(min(anchor * nielsen_mult, anchor + nielsen_abs)))
+        # Nielsen (2025) distance guardrail: also cap by 30-day longest distance (converted via easy pace)
+        longest_km_30d = float(getattr(self.snap, "recent_longest_km_30d", 0.0) or 0.0)
+        if longest_km_30d >= 4.0 and not prior_sim_runs and self.easy_speed_m_min > 80.0:
+            dist_cap_min = int(math.ceil((longest_km_30d * nielsen_mult * 1000.0) / self.easy_speed_m_min)) + 2
+            safe_cap = min(safe_cap, max(28, dist_cap_min))
         wi = self.day_to_week[d]
         if wi == 0 and not prior_sim_runs:
             if self.snap.days_since_last_run >= 21:
@@ -437,6 +459,7 @@ class TrajectoryOptimizer:
         def _apply_filters(pool_in: list[str]) -> list[str]:
             p = list(pool_in)
             interval_types = {
+                "LONG_RUN_STEADY",
                 "PROGRESSION_RUN",
                 "SUB_THRESHOLD_CRUISE",
                 "THRESHOLD_INTERVALS",
@@ -446,7 +469,7 @@ class TrajectoryOptimizer:
             if not self.prefs.allow_intervals:
                 p = [t for t in p if t not in interval_types]
             if not self.prefs.allow_long_runs:
-                p = [t for t in p if t != "LONG_RUN"]
+                p = [t for t in p if t not in LONG_RUN_TYPES]
 
             if req == "FILTER:EASY_ONLY":
                 p = [t for t in p if t in ("RECOVERY_RUN", "ECONOMY_RUN", "EASY_RUN")]
@@ -457,7 +480,7 @@ class TrajectoryOptimizer:
                 if not p:
                     p = ["EASY_RUN", "ECONOMY_RUN"]
             elif req == "FILTER:NO_LONG":
-                p = [t for t in p if t != "LONG_RUN"]
+                p = [t for t in p if t not in LONG_RUN_TYPES]
                 if not p:
                     p = ["EASY_RUN", "STRIDES_EASY", "ECONOMY_RUN"]
             elif req == "FILTER:INTERVALS" and pre_match < 60 and not hot:
@@ -479,10 +502,12 @@ class TrajectoryOptimizer:
 
         day_offset = (d - self.as_of).days
         bio_hi_ok = True
+        bio_red_horizon = 4
         if self.wellness_summary is not None and getattr(self.wellness_summary, "has_data", False):
             caution_h = int(getattr(self.wellness_summary, "caution_horizon_days", 2))
+            bio_red_horizon = max(4, caution_h)
             if not getattr(self.wellness_summary, "high_intensity_allowed", True) and 0 <= day_offset <= caution_h:
-                # Multi-day autonomic caution (yellow/red): protect only within caution_horizon_days (e.g. 2d for yellow)
+                # Multi-day autonomic caution (yellow/red): protect across full caution_horizon_days
                 bio_hi_ok = False
             elif getattr(self.wellness_summary, "acute_today_only", False) and day_offset == 0:
                 # Isolated 1-night short sleep or 1-day RHR spike (Craven 2022 / Walsh 2021): Day 0 only!
@@ -513,9 +538,9 @@ class TrajectoryOptimizer:
             return _apply_filters(["RECOVERY_RUN", "ECONOMY_RUN"])
         if wi == 0 and self.snap.risk_band == "red":
             return _apply_filters(["RECOVERY_RUN", "ECONOMY_RUN"])
-        # Plews & Kiviniemi HRV-guided rule: when autonomic recovery is RED, substitute hard work with easy/recovery
+        # Plews & Kiviniemi HRV-guided rule: protect across FULL caution_horizon_days (even across Monday boundary!)
         if (
-            wi == 0
+            0 <= day_offset <= bio_red_horizon
             and self.wellness_summary is not None
             and getattr(self.wellness_summary, "has_data", False)
             and not getattr(self.wellness_summary, "intensity_allowed", True)
@@ -543,8 +568,26 @@ class TrajectoryOptimizer:
             # Mujika & Padilla (2000): short 20-25m Strides/Economy sessions preserve rhythm while shedding fatigue
             return _apply_filters(["EASY_RUN", "STRIDES_EASY", "ECONOMY_RUN"])
 
+        # Joint-run awareness: faster partner runs Easy on shared day so quality stays on solo day!
+        if d in self.joint_run_dates and self.joint_is_faster and not req:
+            if is_long_slot and pre_match < 40:
+                return _apply_filters(["LONG_RUN", "EASY_RUN"] + short_cap_econ)
+            return _apply_filters(["EASY_RUN", "STRIDES_EASY"] + short_cap_econ)
+
         if is_long_slot and pre_match < 40 and req not in ("FILTER:EASY_ONLY", "FILTER:NO_LONG", "FILTER:INTERVALS"):
-            return _apply_filters(["LONG_RUN", "EASY_RUN"] + short_cap_econ)
+            lr_pool = ["LONG_RUN", "EASY_RUN"] + short_cap_econ
+            # Allow explicit LONG_RUN_STEADY only in build/peak when healthy, green, >=55m, and no football next day
+            if (
+                phase in ("build", "peak")
+                and self.week_target_lr_mins[wi] >= 55
+                and eff_cap >= 55
+                and self.snap.risk_band == "green"
+                and bio_hi_ok
+                and not hot
+                and post_48h < 60
+            ):
+                lr_pool.insert(1, "LONG_RUN_STEADY")
+            return _apply_filters(lr_pool)
 
         if hot:
             return _apply_filters(["EASY_RUN"] + short_cap_econ)
@@ -630,6 +673,8 @@ class TrajectoryOptimizer:
                 t_min = max(t_min, 28)
             elif wtype == "STRIDES_EASY":
                 t_min = max(t_min, 20 if short_open_ok else 28)
+            elif wtype in LONG_RUN_TYPES and self.snap.recent_longest_min_30d >= 45.0:
+                t_min = max(t_min, 38)
         eff_cap = cap if cap is not None else t_max
         # Apply physiological duration ceilings around football matches
         pre_match = self.match_map.get(d + timedelta(days=1), 0)
@@ -720,6 +765,9 @@ class TrajectoryOptimizer:
         assessment_count = 0
 
         daily_cv_loads: list[float] = []
+        # Rolling daily load buffer seeded with prior 6d loads for cross-week 4-day binge protection
+        rolling_cv_buf: list[float] = [float(p[0]) for p in self.prior_6d_loads] if (self.prior_6d_loads and len(self.prior_6d_loads) == 6) else []
+        rolling_mech_buf: list[float] = [float(p[1]) for p in self.prior_6d_loads] if (self.prior_6d_loads and len(self.prior_6d_loads) == 6) else []
         week_mins = [0.0] * len(self.weeks)
         week_non_race_mins = [0.0] * len(self.weeks)
         week_max_dur = [0] * len(self.weeks)
@@ -748,7 +796,7 @@ class TrajectoryOptimizer:
                     last_hard_date = d
             else:
                 wtype, mins = entry
-                r_cv, r_mech = _fast_loads(wtype, mins, self.easy_speed_m_min)
+                r_cv, r_mech = _fast_loads(wtype, mins, self.easy_speed_m_min, self.cv_rate_per_min)
                 c_load, m_load = r_cv + m_cv, r_mech + m_mech
                 _, _, is_hard, is_easy, _, _ = TYPE_SPECS[wtype]
                 scheduled_order.append((d, wtype, mins))
@@ -758,7 +806,7 @@ class TrajectoryOptimizer:
                 if wtype != "RACE":
                     week_non_race_mins[wi] += mins
                     week_max_dur[wi] = max(week_max_dur[wi], mins)
-                    if wtype == "LONG_RUN":
+                    if wtype in LONG_RUN_TYPES:
                         week_lr_dur[wi] = max(week_lr_dur[wi], mins)
                     else:
                         week_non_lr_max[wi] = max(week_non_lr_max[wi], mins)
@@ -783,7 +831,7 @@ class TrajectoryOptimizer:
                     sub_t_count += 1
                 elif wtype == "STRIDES_EASY":
                     strides_count += 1
-                elif wtype == "LONG_RUN":
+                elif wtype in LONG_RUN_TYPES:
                     long_count += 1
                 elif wtype == "VO2MAX_INTERVALS":
                     vo2_count += 1
@@ -791,7 +839,7 @@ class TrajectoryOptimizer:
                     assessment_count += 1
 
                 # Hard spacing constraint by exact calendar-date gap (48h = gap_days >= 2, e.g. Wed -> Fri -> Sun!)
-                is_stressful = is_hard or wtype == "LONG_RUN"
+                is_stressful = is_hard or wtype in LONG_RUN_TYPES
                 if is_stressful:
                     gap_hard = (d - last_hard_date).days
                     if gap_hard < 2 and wtype != "RACE":
@@ -803,14 +851,17 @@ class TrajectoryOptimizer:
                 elif match_mins_today >= 45:
                     last_hard_date = d
 
-                # Minimum 5-day spacing between consecutive LONG_RUNs (prevents Sat LONG_RUN + Mon LONG_RUN across week boundary)
-                if wtype == "LONG_RUN":
+                # Duration-based 5-day long-run spacing across week boundaries (prevents Sat EASY 62m -> Mon LONG 68m!)
+                lr_dur_thresh = max(50, int(round(0.85 * max(self.week_target_lr_mins[wi], 50))))
+                is_lr_equiv = (wtype in LONG_RUN_TYPES) or (wtype != "RACE" and mins >= lr_dur_thresh)
+                if is_lr_equiv:
                     if last_long_run_date is not None and (d - last_long_run_date).days < 5:
                         hard_violations += 1
                         safety_pen += 28.0
                     # Cardiac-drift gating: when stream Pa:Hr decoupling > 6%, consolidate aerobic durability before extending LONG_RUN
                     if (
-                        self.twin.avg_decoupling_pct is not None
+                        wtype in LONG_RUN_TYPES
+                        and self.twin.avg_decoupling_pct is not None
                         and self.twin.avg_decoupling_pct > 6.0
                         and self.snap.recent_longest_min_30d >= 35.0
                         and mins > self.snap.recent_longest_min_30d + 2.0
@@ -825,18 +876,18 @@ class TrajectoryOptimizer:
                 if post_24 >= 60 and wtype != "RECOVERY_RUN" and wtype != "RACE":
                     hard_violations += 1
                     safety_pen += 32.0
-                if pre_m >= 60 and (is_hard or wtype == "LONG_RUN" or mins > 38) and wtype != "RACE":
+                if pre_m >= 60 and (is_hard or wtype in LONG_RUN_TYPES or mins > 38) and wtype != "RACE":
                     hard_violations += 1
                     safety_pen += 28.0
                 if post_48 >= 60 and wtype in ("VO2MAX_INTERVALS", "THRESHOLD_INTERVALS", "ASSESSMENT_6MIN"):
                     hard_violations += 1
                     safety_pen += 26.0
-                elif post_48 >= 60 and wtype in ("SUB_THRESHOLD_CRUISE", "PROGRESSION_RUN", "STRIDES_EASY"):
+                elif post_48 >= 60 and wtype in ("SUB_THRESHOLD_CRUISE", "PROGRESSION_RUN", "STRIDES_EASY", "LONG_RUN_STEADY"):
                     safety_pen += 6.5  # Prefer MD+3..MD+5 (Wed-Fri) for quality after 90m match
 
                 # Nielsen et al. (2025, BJSM) 30-day rolling single-session spike guardrail across ALL non-race workouts!
                 ov_d = self.overrides.get(d)
-                explicit_lr_ov = bool(ov_d and ov_d.requested_workout_type == "LONG_RUN")
+                explicit_lr_ov = bool(ov_d and ov_d.requested_workout_type in LONG_RUN_TYPES)
                 if wtype != "RACE" and not explicit_lr_ov:
                     safe_30d_cap = self._safe_session_cap_for_day(d, sim_runs_30d)
                     if mins > safe_30d_cap:
@@ -853,7 +904,7 @@ class TrajectoryOptimizer:
                     safety_pen += 30.0
                 if phase == "deload" and is_hard:
                     safety_pen += 22.0
-                if phase == "taper" and wtype in ("THRESHOLD_INTERVALS", "VO2MAX_INTERVALS", "LONG_RUN"):
+                if phase == "taper" and wtype in ("THRESHOLD_INTERVALS", "VO2MAX_INTERVALS", "LONG_RUN", "LONG_RUN_STEADY"):
                     safety_pen += 18.0
 
                 # Record race day TSB (before race load)
@@ -873,6 +924,42 @@ class TrajectoryOptimizer:
             mech_atl = mech_atl + self.k_mech_atl * (m_load - mech_atl)
 
             daily_cv_loads.append(c_load)
+            rolling_cv_buf.append(c_load)
+            rolling_mech_buf.append(m_load)
+            # Synchronous cross-week 4-day & 6-day rolling acute binge guards (prevents Sat->Mon double
+            # bursts AND Wed->Sat->Mon 6-day triple clustering without aliasing normal 7-day Sat->Sat repeats!)
+            if d != self.race_date and entry is not None:
+                cv_ref_d = max(11.5, cv_ctl)
+                mech_ref_d = max(11.5, mech_ctl)
+                if len(rolling_cv_buf) >= 4:
+                    cv_4d = sum(rolling_cv_buf[-4:])
+                    mech_4d = sum(rolling_mech_buf[-4:])
+                    cap_4d = min(1.26, self.cv_acwr_cap - 0.08)
+                    if cv_4d > cv_ref_d * 7.0 * cap_4d:
+                        binge_ex = (cv_4d / (cv_ref_d * 7.0)) - cap_4d
+                        safety_pen += binge_ex * 125.0
+                        if binge_ex > 0.08:
+                            hard_violations += 1
+                    if mech_4d > mech_ref_d * 7.0 * cap_4d:
+                        binge_m = (mech_4d / (mech_ref_d * 7.0)) - cap_4d
+                        safety_pen += binge_m * 130.0
+                        if binge_m > 0.08:
+                            hard_violations += 1
+                if len(rolling_cv_buf) >= 6:
+                    cv_6d = sum(rolling_cv_buf[-6:])
+                    mech_6d = sum(rolling_mech_buf[-6:])
+                    cap_6d = self.cv_acwr_cap + 0.05
+                    cap_6d_m = self.mech_acwr_cap + 0.05
+                    if cv_6d > cv_ref_d * 7.0 * cap_6d:
+                        ex6 = (cv_6d / (cv_ref_d * 7.0)) - cap_6d
+                        safety_pen += ex6 * 125.0
+                        if ex6 > 0.08:
+                            hard_violations += 1
+                    if mech_6d > mech_ref_d * 7.0 * cap_6d_m:
+                        ex6m = (mech_6d / (mech_ref_d * 7.0)) - cap_6d_m
+                        safety_pen += ex6m * 130.0
+                        if ex6m > 0.08:
+                            hard_violations += 1
 
         # Evaluate Uncoupled Microcycle Dual-Load ACWR per Mon-Sun training week (Hulin 2016 / Impellizzeri 2020):
         # Eliminates sliding-boxcar weekday-shift aliasing (e.g. Sun Wk1 -> Fri/Sat Wk2 double-counting)
@@ -921,10 +1008,12 @@ class TrajectoryOptimizer:
             if actual_wk > eff_tgt * 1.13:
                 vol_err_pen += ((actual_wk - eff_tgt * 1.13) / max(30.0, eff_tgt)) * 34.0
 
-        # Smooth saturating curve (tanh) for fitness gain so higher realistic gain stays distinguishable
-        raw_gain = ctl_delta * 1.0 + mech_delta * 0.65
-        gain_bonus = 24.0 * math.tanh(max(-1.0, raw_gain) / 4.2)
-        fitness_score = 72.0 + gain_bonus - (vol_err_pen / max(1, len(self.weeks)))
+        # Smooth saturating curve (tanh) for CV fitness gain ONLY (never reward mechanical tissue damage as fitness!)
+        # Busso (2003, MSSE): apply gentle nonlinear fatigue penalty when end_tsb sinks below -18
+        raw_gain = ctl_delta * 1.0
+        busso_pen = max(0.0, (-18.0 - end_tsb) * 0.65) if end_tsb < -18.0 else 0.0
+        gain_bonus = 24.0 * math.tanh(max(-1.0, raw_gain) / 3.8)
+        fitness_score = 72.0 + gain_bonus - busso_pen - (vol_err_pen / max(1, len(self.weeks)))
         if race_tsb is not None:
             optimal_race_tsb = min(14.0, max(4.5, 0.38 * max(10.0, self.snap.ctl)))
             tsb_dist = abs(race_tsb - optimal_race_tsb)
@@ -960,8 +1049,10 @@ class TrajectoryOptimizer:
             if train_non_race_min > 0
             else (easy_min / max(1, total_min)) * 100.0
         )
-        # True time-in-zone naturally sits at ~82-88% easy when a 2-3x/wk runner includes 1 quality/strides run per week!
-        ideal_easy = 83.0 if self.prefs.runs_per_week <= 2 else 85.0
+        # Phase-specific Pyramidal/Polarized TID targets (Casado 2022; Filipas 2022; Oliveira 2024)
+        primary_phase = self.week_phases[0][0] if self.week_phases else "build"
+        phase_easy_tgt = {"base": 87.0, "build": 84.0, "peak": 85.0}.get(primary_phase, 85.0)
+        ideal_easy = max(83.0, phase_easy_tgt - (1.0 if self.prefs.runs_per_week <= 2 else 0.0))
         # Football matches already supply high-intensity intermittent stimulus -> keep running slightly more aerobic
         if any(self.match_map.get(d, 0) >= 60 for d in self.horizon_match_days):
             ideal_easy = max(ideal_easy, 86.0)
@@ -1057,7 +1148,7 @@ class TrajectoryOptimizer:
 
         # --- 5. Variety & Low Monotony (0..100) ---
         variety_score = 76.0
-        non_long_seq = [t for _, t, _ in scheduled_order if t != "LONG_RUN"]
+        non_long_seq = [t for _, t, _ in scheduled_order if t not in LONG_RUN_TYPES]
         for i in range(1, len(non_long_seq)):
             if non_long_seq[i] == non_long_seq[i - 1] and non_long_seq[i] not in ("RECOVERY_RUN",):
                 variety_score -= 14.0
@@ -1111,7 +1202,7 @@ class TrajectoryOptimizer:
                 )
                 if has_free_full_day:
                     pref_score -= 26.0
-            if wtype == "LONG_RUN":
+            if wtype in LONG_RUN_TYPES:
                 long_run_dates.append(d)
                 wi = self.day_to_week[d]
                 if self.prefs.long_run_day:
@@ -1133,8 +1224,11 @@ class TrajectoryOptimizer:
                         pref_score -= 10.0
                     for adj in (d - timedelta(days=1), d + timedelta(days=1)):
                         adj_entry = schedule.get(adj)
-                        if adj_entry and adj_entry[0] in ("SUB_THRESHOLD_CRUISE", "THRESHOLD_INTERVALS", "VO2MAX_INTERVALS", "PROGRESSION_RUN"):
+                        if adj_entry and adj_entry[0] in ("SUB_THRESHOLD_CRUISE", "THRESHOLD_INTERVALS", "VO2MAX_INTERVALS", "PROGRESSION_RUN", "LONG_RUN_STEADY"):
                             pref_score -= 9.0
+            # Joint-run preference fit: reward keeping faster partner's shared day Easy so quality lands on solo day
+            if d in self.joint_run_dates and self.joint_is_faster and TYPE_SPECS[wtype][2]:
+                pref_score -= 20.0
             if self.prefs.runs_per_week <= 4 and (d - timedelta(days=1)) in occ_set:
                 is_forced_pair = bool(
                     (ov and ov.preferred)
@@ -1315,7 +1409,7 @@ class TrajectoryOptimizer:
             long_day: date | None = None
             non_race = [d for d in days if d != self.race_date]
             explicit_lr = next(
-                (d for d in non_race if (self.overrides.get(d) and self.overrides[d].requested_workout_type == "LONG_RUN")),
+                (d for d in non_race if (self.overrides.get(d) and self.overrides[d].requested_workout_type in LONG_RUN_TYPES)),
                 None,
             )
             if explicit_lr is not None:
@@ -1437,9 +1531,9 @@ class TrajectoryOptimizer:
             cur_type, cur_min = cand[d]
             safe_30d_d = self._safe_session_cap_for_day(d, _prior_runs_before(d, cand))
             week_has_lr = any(
-                t == "LONG_RUN" for x, (t, _) in cand.items() if self.day_to_week[x] == wi
+                t in LONG_RUN_TYPES for x, (t, _) in cand.items() if self.day_to_week[x] == wi
             )
-            is_lr = (cur_type == "LONG_RUN" or (
+            is_lr = (cur_type in LONG_RUN_TYPES or (
                 self.prefs.allow_long_runs
                 and not week_has_lr
                 and (not self.prefs.long_run_day or _wd(d) == self.prefs.long_run_day)
@@ -1454,14 +1548,14 @@ class TrajectoryOptimizer:
             cur_type, cur_min = cand[d]
             safe_30d_d = self._safe_session_cap_for_day(d, _prior_runs_before(d, cand))
             delta = rng.choice([-8, -5, -3, 3, 5, 8])
-            if cur_type == "LONG_RUN" and safe_30d_d < 33:
+            if cur_type in LONG_RUN_TYPES and safe_30d_d < 33:
                 cur_type = "EASY_RUN"
             cand[d] = (cur_type, self._clamp_dur(cur_type, cur_min + delta, d, max_30d_cap=safe_30d_d))
         else:
             # Swap a workout onto another open day in the same week (including LONG_RUN when no fixed day!)
             d = rng.choice(sorted_days)
             cur_type, cur_min = cand[d]
-            lock_lr = cur_type == "LONG_RUN" and bool(self.prefs.long_run_day)
+            lock_lr = cur_type in LONG_RUN_TYPES and bool(self.prefs.long_run_day)
             if (
                 d == self.race_date
                 or lock_lr
@@ -1476,7 +1570,7 @@ class TrajectoryOptimizer:
                 safe_30d_dst = self._safe_session_cap_for_day(dst, _prior_runs_before(dst, cand))
                 new_idx = sum(1 for x in cand if x < dst)
                 allowed_dst = self._allowed_types_for_day(
-                    dst, wi, (cur_type == "LONG_RUN" and safe_30d_dst >= 33), new_idx
+                    dst, wi, (cur_type in LONG_RUN_TYPES and safe_30d_dst >= 33), new_idx
                 )
                 new_t = cur_type if cur_type in allowed_dst else allowed_dst[0]
                 cand[dst] = (new_t, self._clamp_dur(new_t, cur_min, dst, max_30d_cap=safe_30d_dst))
@@ -1585,6 +1679,7 @@ class TrajectoryOptimizer:
             "EASY_RUN": "Easy Duurloop",
             "ECONOMY_RUN": "Economy Run",
             "LONG_RUN": "Lange Duurloop",
+            "LONG_RUN_STEADY": "Lange Duurloop met Steady Finish",
         }
         only_runner = [nice.get(t, t) for t in runner_types if t not in winner_types]
         alt_label = f"alternatief met {only_runner[0]}" if only_runner else "#2 strategie"
