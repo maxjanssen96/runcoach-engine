@@ -38,6 +38,7 @@ from models import (
     PlannedWorkout,
     format_duration,
     format_pace,
+    long_run_text,
 )
 
 if TYPE_CHECKING:
@@ -253,7 +254,7 @@ class CoachService:
         return (
             f"[RunCoach Coach-chat verzoek van {athlete.name} (athlete_id={athlete.athlete_id}, horloge={athlete.watch_model})]\n"
             f"Vandaag is {today.isoformat()} ({WEEKDAY_NL[WEEKDAY_CODES[today.weekday()]]}).\n"
-            f"Huidige voorkeuren: {p.runs_per_week}x/week (voorkeursdagen: {','.join(p.preferred_days)}, lange duurloop: {p.long_run_day or 'geen voorkeur'}, doel: {races_text(p) or goal_text(p.goal)}).\n"
+            f"Huidige voorkeuren: {p.runs_per_week}x/week (voorkeursdagen: {','.join(p.preferred_days)}, lange duurloop: {long_run_text(p.long_run_day)}, doel: {races_text(p) or goal_text(p.goal)}).\n"
             f"Status: CTL={snap.ctl:.1f}, ATL={snap.atl:.1f}, TSB={snap.tsb:+.1f}, ACWR={snap.acwr:.2f} ({snap.risk_band}), VDOT={athlete.vdot:.1f}.\n"
             f"Huidige geplande trainingen:\n{plan_block}\n\n"
             "HARDE VEILIGHEIDS- & SCOPEREGELS (ALTIJD VOLGEN, GEEN UITZONDERINGEN):\n"

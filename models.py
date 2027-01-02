@@ -9,6 +9,20 @@ from typing import Any
 
 WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 RUN_SPORTS = frozenset({"run", "trailrun", "virtualrun", "treadmill"})
+LONG_RUN_WEEKEND = "weekend"  # long_run_day: Saturday or Sunday, whichever fits that week
+WEEKEND_LABEL_NL = "weekend (zaterdag of zondag)"
+
+
+def long_run_text(choice: str) -> str:
+    """The long-run setting for the coach: the weekday code, the weekend, or no preference."""
+    return WEEKEND_LABEL_NL if choice == LONG_RUN_WEEKEND else choice or "geen voorkeur"
+
+
+def long_run_days(choice: str) -> tuple[str, ...]:
+    """The weekdays the long-run setting allows; empty without a preference."""
+    return ("sat", "sun") if choice == LONG_RUN_WEEKEND else (choice,) if choice else ()
+
+
 WEEKDAY_NL = {
     "mon": "maandag",
     "tue": "dinsdag",
@@ -256,7 +270,7 @@ class Preferences:
     max_runs_per_week: int = 5
     preferred_days: list[str] = field(default_factory=lambda: ["wed", "sun"])
     unavailable_weekdays: list[str] = field(default_factory=list)
-    long_run_day: str = ""  # Empty = no preference (algorithm chooses optimal day)
+    long_run_day: str = ""  # A weekday or "weekend"; empty = no preference (algorithm chooses optimal day)
     min_minutes_by_day: dict[str, int] = field(default_factory=dict)  # Optional: a run on this weekday lasts at least this long
     max_minutes_by_day: dict[str, int] = field(default_factory=dict)  # Optional per-weekday cap (empty = algorithm decides)
     min_run_minutes: int = 20
@@ -368,7 +382,7 @@ class Preferences:
             k: int(v) for k, v in raw_caps.items() if k in WEEKDAY_CODES and v is not None and str(v).strip() != ""
         }
         raw_lr = str(data.get("long_run_day", defaults.long_run_day) or "").strip().lower()
-        clean_lr = raw_lr if raw_lr in WEEKDAY_CODES else ""
+        clean_lr = raw_lr if raw_lr in (*WEEKDAY_CODES, LONG_RUN_WEEKEND) else ""
         return cls(
             runs_per_week=int(data.get("runs_per_week", defaults.runs_per_week)),
             min_runs_per_week=int(data.get("min_runs_per_week", defaults.min_runs_per_week)),

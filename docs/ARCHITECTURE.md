@@ -107,7 +107,7 @@ Replaces the former 1,400-line stdlib `BaseHTTPRequestHandler` (`do_POST` was 91
 - `wellness.py` — Biometric readiness (EWMA HRV for rMSSD & SDNN, 2-day RHR delta, acute vs. chronic sleep debt, illness detection).
 - `optimizer.py` & `planner.py` — 21-day Beam Search + Simulated Annealing trajectory optimizer, Nielsen 30d single-session spike cap, 5-day long-run spacing, Bosquet exponential taper, earned deload gating.
 - `jump.py` — Rule for a run much longer than the longest of the 30 days before it (more than 10%, about double): the warnings the athlete reads and the easy days around it.
-- `season.py` — Several races in one season (`Preferences.races`, only filled with two or more): week calendar counted back from every race (build, taper, race, recovery), long-run milestones, plain-Dutch season lines and feasibility warnings. With one goal or none it is not used and plans are unchanged.
+- `season.py` — Several races in one season (`Preferences.races`, used with two or more races, or one race with its own distance): week calendar counted back from every race (build, taper, race, recovery), long-run milestones, plain-Dutch season lines and feasibility warnings. Up to 3 runs a week: two build weeks, then a lighter one; in weeks too small for normal runs the optimizer keeps the run count with short easy runs around one longest run. Otherwise it is not used and plans are unchanged.
 - `workouts.py`, `joint_run.py`, `external_sport.py`, `adherence.py`, `audit.py`.
 
 ### `tests/`, Tooling & CI

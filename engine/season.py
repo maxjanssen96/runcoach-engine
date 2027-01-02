@@ -17,7 +17,7 @@ no trial tested them. Elevation and terrain are not modelled.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 from models import FitnessSnapshot, Goal, Preferences
@@ -37,6 +37,7 @@ _AFTER = {
 _AFTER_SHORT = (("deload", 0.80),)
 _REST_DAYS = {"half_marathon": 2, "marathon": 4}  # days without running right after the race, others 1
 _WEEKLY_GROWTH = 1.06  # counting back; slower than the +10% safety rule, so a missed week does no harm
+_LIGHT_SHARE = 0.75  # longest run of a lighter week, as a share of the longest recent one
 _TIME_ON_FEET = 0.8  # share of the expected race time to reach in the longest training run
 _USUAL_LONG = ((5.0, 60), (10.0, 75), (21.0975, 105), (42.195, 150))
 _FALLBACK_PACE = 390  # sec/km when the app has no estimate yet
@@ -119,11 +120,13 @@ class Season:
             self._fixed.setdefault(monday(r.race_date) - WEEK, SeasonWeek("taper", "taper", 0.72, r))
         for week, info in after:
             self._fixed.setdefault(week, info)
-        # Every fourth week a little easier, counted back from each main race until the main race before it
+        # A lighter week counted back from each main race until the main race before it: after every two build weeks up
+        # to 3 runs a week (then the 2 taper weeks follow two build weeks), else every fourth week. Convention, not proven.
         easier = 0.85 if prefs.runs_per_week <= 3 else 0.80
+        first, every = (4, 3) if prefs.runs_per_week <= 3 else (6, 4)
         for i, r in enumerate(self.main):
             start = monday(self.main[i - 1].race_date) if i else date.min
-            for n in range(6, 80, 4):
+            for n in range(first, 80, every):
                 week = monday(r.race_date) - n * WEEK
                 if week <= start:
                     break
@@ -201,6 +204,21 @@ class Season:
             need = max(need, min(recent_longest, 75.0))
         return round(need * (0.8 if week.kind in ("easier", "after") else 1.0))
 
+    def wanted_long_run(self, d: date, recent_longest: float) -> int:
+        """`long_run` with the pattern for up to 3 runs a week, before the +10% rule for a single run.
+
+        A build week goes straight for the longest run of the race (the +10% rule sets the pace), a lighter week
+        holds a clearly shorter one.
+        """
+        minutes, week = self.long_run(d, recent_longest), self.week(d)
+        if not minutes or self._runs > 3:
+            return minutes
+        if week.kind == "build" and monday(d) <= self.last_long_run_week(week.race):
+            return max(minutes, self.peak_long_run(week.race))
+        if week.kind == "easier":
+            return min(minutes, max(33, round(_LIGHT_SHARE * recent_longest)))  # 33 min: still a long run
+        return minutes
+
 
 # ---------- What the athlete reads ----------
 RACE_NL = {"5k": "5 km", "10k": "10 km", "half_marathon": "halve marathon", "marathon": "marathon", "general_fitness": "wedstrijd"}
@@ -238,6 +256,9 @@ def time_notes(prefs: Preferences, today: date, snap: FitnessSnapshot | None) ->
             f"{distance_label(r)[0].upper()}{distance_label(r)[1:]}: naar schatting ongeveer {about} uur onderweg. {how} "
             f"De app mikt op een langste training van ongeveer {season.peak_long_run(r)} minuten. Dat is een vuistregel, niet bewezen."
         )
+    if notes:
+        peak = max(season.peak_long_run(r) for r in season.races if r.custom and r.race_date >= today)
+        notes += [note for note in (volume_note(snap, peak), hold_note(snap)) if note]
     return notes
 
 
@@ -268,13 +289,48 @@ def next_step(longest: float, cautious: bool) -> float:
     return min(base * (1.07 if cautious else 1.10), base + (5.5 if cautious else 7.5))
 
 
-def expected_long_runs(season: Season, today: date, longest: float, cautious: bool) -> dict[date, float]:
-    """Long run per coming week when nothing is missed: the milestone, but never a bigger step than the +10% rule."""
+def hold_note(snap: FitnessSnapshot | None) -> str:
+    """Why the long run doesn't grow for now; empty when all is well."""
+    band = snap.risk_band if snap else "green"
+    if band in ("orange", "red"):
+        return (
+            f"Je belasting of herstel staat nu op {'oranje' if band == 'orange' else 'rood'}: zolang dat zo is, bouwt de app "
+            "je lange duurloop niet op."
+        )
+    if band == "yellow" and snap.recent_longest_min_30d >= 33:
+        return (
+            f"Je belasting of herstel staat nu op geel: zolang dat zo is, wordt je lange duurloop niet langer dan "
+            f"{snap.recent_longest_min_30d:.0f} minuten. Bij groen bouwt de app weer op."
+        )
+    return ""
+
+
+def volume_note(snap: FitnessSnapshot | None, peak: int) -> str:
+    """The long run aimed at is longer than a whole week now: say that it may well end lower."""
+    weekly = snap.chronic_weekly_min_28d if snap else 0.0
+    if not 0 < weekly < peak:
+        return ""
+    return (
+        f"Nu loop je ongeveer {5 * round(weekly / 5)} minuten per week. Een training van {peak} minuten past daar nog niet bij. "
+        "De app laat je weken niet sneller groeien dan veilig is, dus je langste training kan flink lager uitkomen."
+    )
+
+
+def expected_long_runs(
+    season: Season, today: date, longest: float, cautious: bool, snap: FitnessSnapshot | None = None
+) -> dict[date, float]:
+    """Long run per coming week when nothing is missed: the milestone, but never a bigger step than the +10% rule.
+
+    The first week also follows today's `snap`, as the plan does: no growth on yellow, none at all on orange or red.
+    """
+    band = snap.risk_band if snap else "green"
     recent, found = [longest], {}
     week = monday(today) + WEEK
     while week < season.races[-1].race_date:
         best = max(recent[-4:])
-        run = min(float(season.long_run(week, best)), next_step(best, cautious))
+        run = min(float(season.wanted_long_run(week, best)), next_step(best, cautious))
+        if not found and band != "green":
+            run = min(run, best) if band == "yellow" else 0.0
         found[week] = run
         recent.append(run)
         week += WEEK
@@ -287,7 +343,7 @@ def season_lines(prefs: Preferences, today: date, longest: float, snap: FitnessS
     ahead = [r for r in season.races if r.race_date >= today]
     if not ahead:
         return []
-    runs = expected_long_runs(season, today, longest, prefs.injury_sensitivity == "conservative")
+    runs = expected_long_runs(season, today, longest, prefs.injury_sensitivity == "conservative", snap)
     parts: list[tuple[str, Goal, date, date]] = []  # (group, race, first Monday, last Monday)
     week, end = monday(today), monday(ahead[-1].race_date) + 3 * WEEK
     while week <= end:
@@ -316,6 +372,24 @@ def season_lines(prefs: Preferences, today: date, longest: float, snap: FitnessS
     return lines
 
 
+def season_overview(prefs: Preferences, today: date, longest: float, snap: FitnessSnapshot | None = None) -> list[str]:
+    """The season and the long run per week for the coach. No race names: they can be place names."""
+    season = Season.of(prefs, snap)
+    if not season or season.races[-1].race_date < today:
+        return []
+    nameless = replace(prefs, goal=replace(prefs.goal, race_name=""), races=[replace(r, race_name="") for r in prefs.races])
+    runs = expected_long_runs(season, today, longest, prefs.injury_sensitivity == "conservative", snap)
+    weeks = ", ".join(f"{day_nl(w)} {m:.0f}" if m >= 33 else f"{day_nl(w)} geen" for w, m in runs.items())
+    lines = season_lines(nameless, today, longest, snap)
+    if weeks:
+        lines.append(
+            f"Verwachte lange duurloop in minuten per week (begin van de week; schatting als niets uitvalt, "
+            f"het schema kan afwijken): {weeks}."
+        )
+    peak = max(season.peak_long_run(r) for r in season.races if r.race_date >= today)
+    return lines + [note for note in (volume_note(snap, peak), hold_note(snap)) if note]
+
+
 def season_warnings(
     prefs: Preferences, today: date, longest: float, estimates: dict[str, float], snap: FitnessSnapshot | None = None
 ) -> list[str]:
@@ -326,7 +400,7 @@ def season_warnings(
     season = Season(prefs, snap)
     ahead = [r for r in season.races if r.race_date >= today]
     cautious = prefs.injury_sensitivity == "conservative"
-    runs = expected_long_runs(season, today, longest, cautious) if ahead else {}
+    runs = expected_long_runs(season, today, longest, cautious, snap) if ahead else {}
     found = []
     for r in ahead:
         label, day = race_label(r), day_nl(r.race_date)

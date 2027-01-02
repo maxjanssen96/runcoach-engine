@@ -10,7 +10,7 @@ from urllib.parse import quote_plus
 from flask import Blueprint, Response, request
 
 from engine.season import GOAL_TYPES, MAIN, SIDE, day_nl, parse_clock
-from models import WEEKDAY_CODES, DayOverride, Goal, Preferences, SportBreak
+from models import LONG_RUN_WEEKEND, WEEKDAY_CODES, DayOverride, Goal, Preferences, SportBreak
 from web.components import pause_help
 from web.components.planning import day_choices_text, erasable_day_choices
 from web.components.races import races_state
@@ -329,7 +329,7 @@ def save_preferences():
                 athlete.preferences.max_runs_per_week, athlete.preferences.runs_per_week
             )
             raw_lr_day = form.get("long_run_day", athlete.preferences.long_run_day).strip().lower()
-            athlete.preferences.long_run_day = raw_lr_day if raw_lr_day in WEEKDAY_CODES else ""
+            athlete.preferences.long_run_day = raw_lr_day if raw_lr_day in (*WEEKDAY_CODES, LONG_RUN_WEEKEND) else ""
             athlete.preferences.injury_sensitivity = form.get(
                 "injury_sensitivity", athlete.preferences.injury_sensitivity
             )

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from engine.adherence import match_activities_to_planned
 from engine.calibration import compute_hr_zones, is_cadence_locked_hr
 from engine.external_sport import get_match_minutes_for_date
+from engine.season import season_overview
 from models import (
     RUN_SPORTS,
     WEEKDAY_CODES,
@@ -298,4 +299,9 @@ def coming_plan(service: "RunCoachService", athlete: Athlete, today: date) -> st
         lines += [f"  waarschuwing: {text}" for text in warnings.get(w.scheduled_date, [])]
     lines = lines or ["(geen trainingen gepland in de komende 14 dagen)"]
     lines += _rest_lines(service, athlete, today, {w.scheduled_date for w in workouts})
+    season = season_overview(
+        athlete.preferences, today, service.longest_training_run(athlete), service.get_snapshot(aid, as_of=today)
+    )
+    if season:
+        lines += ["Seizoen (de opbouw na deze 14 dagen):", *season]
     return "\n".join(lines)

@@ -33,7 +33,7 @@ from coach.connection import (  # noqa: F401 - some names are re-exported
     without_private_data,
 )
 from engine.season import goal_text, races_text
-from models import RUN_SPORTS, WEEKDAY_CODES, WEEKDAY_NL, WEEKDAY_SHORT_NL, Athlete
+from models import RUN_SPORTS, WEEKDAY_CODES, WEEKDAY_NL, WEEKDAY_SHORT_NL, Athlete, long_run_text
 
 if TYPE_CHECKING:
     from service import RunCoachService
@@ -87,7 +87,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_plan_reasons",
-        "description": "Lees het schema van de komende 14 dagen met waarom elke training er staat, de waarschuwingen en waarom een dag rust is.",
+        "description": "Lees het schema van de komende 14 dagen met waarom elke training er staat, de waarschuwingen en waarom een dag rust is, plus de seizoensopbouw met de verwachte lange duurloop per week tot de laatste wedstrijd.",
         "input_schema": {"type": "object", "properties": {}, "required": []},
     },
     {
@@ -350,7 +350,7 @@ class AICoach:
             f"Vandaag: {today.isoformat()} ({WEEKDAY_NL[WEEKDAY_CODES[today.weekday()]]}).\n"
             f"Atleet: {athlete.name} (horloge: {athlete.watch_model}).\n"
             f"Voorkeuren: {p.runs_per_week}x/week, dagen {','.join(p.preferred_days)}, "
-            f"lange duurloop {p.long_run_day or 'geen voorkeur'}, doel {goal_text(p.goal)}"
+            f"lange duurloop {long_run_text(p.long_run_day)}, doel {goal_text(p.goal)}"
             f"{' op ' + p.goal.race_date.isoformat() if p.goal.race_date else ''}.\n"
             f"{'Nooit 2 dagen achter elkaar rennen staat aan (Instellingen, Training).' + chr(10) if p.no_consecutive_days else ''}"
             f"{'Alle wedstrijden: ' + races_text(p) + '.' + chr(10) if p.races else ''}"

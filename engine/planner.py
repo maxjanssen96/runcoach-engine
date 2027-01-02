@@ -27,7 +27,7 @@ from engine.external_sport import (
 )
 from engine.jump import big_jumps, jump_level, planned_references, rest_days
 from engine.metrics import compute_activity_loads, compute_fitness_snapshot
-from engine.optimizer import OptimizationReport, TrajectoryOptimizer
+from engine.optimizer import LONG_RUN_TYPES, OptimizationReport, TrajectoryOptimizer
 from engine.season import Season
 from engine.wellness import WellnessSummary, analyze_wellness
 from engine.workouts import build_workout
@@ -302,6 +302,21 @@ def _compute_weekly_target_minutes(
     return round(max(min_floor, min(goal_max, target)), 1)
 
 
+def _season_limit(
+    season: Season, activities: list[Activity], week_start: date, week_idx: int
+) -> tuple[list[tuple[date, float]], date, float, float]:
+    """The runs (races left out), this Monday, the usual week of the last four and the most a week may hold."""
+    runs = [
+        (a.run_date, a.moving_time_sec / 60.0)
+        for a in activities
+        if a.sport_type.lower() in ("run", "trailrun", "virtualrun", "treadmill") and a.run_date not in season.dates
+    ]
+    this_monday = week_start - timedelta(days=7 * week_idx)
+    weeks = [sum(m for d, m in runs if 1 <= (this_monday - d).days - 7 * k <= 7) for k in range(4)]
+    usual = max(sum(weeks) / 4.0, sorted(weeks)[-2])  # one unusual week doesn't count
+    return runs, this_monday, usual, (usual * 1.12 + 5.0) * 1.06**week_idx
+
+
 def _season_week_minutes(
     season: Season,
     activities: list[Activity],
@@ -313,15 +328,7 @@ def _season_week_minutes(
     snap: FitnessSnapshot,
 ) -> float:
     """Weekly minutes in a season with several races: room for the long run, about 12% growth a week, races left out."""
-    runs = [
-        (a.run_date, a.moving_time_sec / 60.0)
-        for a in activities
-        if a.sport_type.lower() in ("run", "trailrun", "virtualrun", "treadmill") and a.run_date not in season.dates
-    ]
-    this_monday = week_start - timedelta(days=7 * week_idx)
-    weeks = [sum(m for d, m in runs if 1 <= (this_monday - d).days - 7 * k <= 7) for k in range(4)]
-    usual = max(sum(weeks) / 4.0, sorted(weeks)[-2])  # one unusual week doesn't count
-    limit = (usual * 1.12 + 5.0) * 1.06**week_idx
+    runs, this_monday, usual, limit = _season_limit(season, activities, week_start, week_idx)
     minutes = min(minutes, max(52.0, limit * volume))
     # Only lift the minutes for the long run when all is well: after a break or on yellow the reduced minutes stand
     if snap.risk_band != "green" or snap.days_since_last_run >= 7 or volume < 0.8:
@@ -550,6 +557,7 @@ def generate_adaptive_plan(
     week_phases: list[tuple[str, float]] = []
     week_target_mins: list[float] = []
     week_target_runs: list[int] = []
+    week_cap_mins: list[float] = []  # how far the long run may raise a week; the target itself when it may not
 
     recent_match_days_ago = [
         k
@@ -651,6 +659,7 @@ def generate_adaptive_plan(
             w_min = round(w_min * (1.0 + 0.045 * build_step), 1)
         if season and season.week(wdays[0]):
             w_min = _season_week_minutes(season, activities, wdays[0], wi, w_min, phase_mult, prefs, snap)
+        phase_reduced = phase_mult < 1.0 or week_match_min >= 40
         # Concurrent-load adjustment: double-match week 62%, full 90m week 86% (72-79% first 2 wks back from Winterstop!), 45m week 94%, no-match 100%
         if week_match_min >= 135:
             w_min = round(w_min * 0.62, 1)
@@ -670,6 +679,7 @@ def generate_adaptive_plan(
             transition_step = wi + (1 if days_since_last_match >= 8 else 0)
             cap_break_jump = actual_recent_run_wk * (1.13 + 0.08 * transition_step) + 6.0 * (transition_step + 1)
             w_min = round(min(w_min, cap_break_jump), 1)
+            phase_reduced = True
 
         # Winterstop / Zomerstop micro-periodization: gentle endurance boost mid-break, fresh transition week before return
         brk_phase = get_break_periodization_phase(prefs, wdays[3])
@@ -688,6 +698,19 @@ def generate_adaptive_plan(
         )
         min_rem = 18.0 if phase == "taper" else 24.0
         week_target_mins.append(max(min_rem, w_min - done_min_w))
+        cap = week_target_mins[-1]
+        if (
+            season
+            and season.week(wdays[0])
+            and snap.risk_band == "green"
+            and snap.days_since_last_run < 7
+            and not phase_reduced
+            and brk_phase != "transition"
+            and not (wellness.has_data and wellness.volume_multiplier < 1.0)
+            and not done_min_w
+        ):
+            cap = max(cap, 52.0, _season_limit(season, activities, wdays[0], wi)[3])
+        week_cap_mins.append(cap)
 
     assessment_due = _needs_assessment(athlete, as_of)
     recent_run_history = [
@@ -738,6 +761,7 @@ def generate_adaptive_plan(
         week_phases=week_phases,
         week_target_mins=week_target_mins,
         week_target_runs=week_target_runs,
+        week_cap_mins=week_cap_mins,
         completed_dates=completed_dates,
         overrides=overrides,
         weather_by_date=weather_by_date,
@@ -788,6 +812,7 @@ def generate_adaptive_plan(
             athlete, d, wtype, mins, phase, snap, twin, report, ov, weather, wi,
             jump=jump_level(mins, references.get(d, 0.0)),
         )
+        reasoning += optimizer.long_run_note(d, best_sched)
         eff_cap = (
             ov.max_minutes
             if (ov and ov.max_minutes is not None)

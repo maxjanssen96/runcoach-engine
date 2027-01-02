@@ -10,6 +10,7 @@ from engine.external_sport import (
     get_match_minutes_for_date,
 )
 from models import (
+    LONG_RUN_WEEKEND,
     WEEKDAY_CODES,
     WEEKDAY_NL,
     WEEKDAY_SHORT_NL,
@@ -18,6 +19,7 @@ from models import (
     DayOverride,
     PlannedWorkout,
     format_duration,
+    long_run_days,
 )
 from web.components import (
     BUCKET_META,
@@ -855,7 +857,7 @@ def render_training_settings(athlete: Athlete, races_html: str = "") -> str:
         max_val = str(max_m) if max_m is not None else ""
         lr_pill = (
             "<span class='pill pill-brand'>Duurloop</span>"
-            if (athlete.preferences.long_run_day and wd == athlete.preferences.long_run_day)
+            if wd in long_run_days(athlete.preferences.long_run_day)
             else ""
         )
 
@@ -888,6 +890,8 @@ def render_training_settings(athlete: Athlete, races_html: str = "") -> str:
             f"<option value='{wd}' {'selected' if athlete.preferences.long_run_day == wd else ''}>{WEEKDAY_NL[wd].capitalize()}</option>"
             for wd in WEEKDAY_CODES
         )
+        + f"<option value='{LONG_RUN_WEEKEND}' {'selected' if athlete.preferences.long_run_day == LONG_RUN_WEEKEND else ''}>"
+        "Weekend (zaterdag of zondag)</option>"
     )
     sens_opts = "".join(
         f"<option value='{s}' {'selected' if athlete.preferences.injury_sensitivity == s else ''}>{lbl}</option>"

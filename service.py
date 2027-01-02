@@ -37,6 +37,7 @@ from routing import RouteService
 from models import (
     RUN_SPORTS,
     WEEKDAY_CODES,
+    WEEKDAY_NL,
     Activity,
     Athlete,
     DayOverride,
@@ -47,7 +48,7 @@ from models import (
     WeatherDay,
     WellnessDay,
     WorkoutStep,
-    WEEKDAY_NL,
+    long_run_days,
 )
 
 logger = logging.getLogger(__name__)
@@ -1076,7 +1077,7 @@ class RunCoachService(AccountsMixin, DeletionMixin, JointNoticeMixin):
             athlete.preferences.max_runs_per_week = max(
                 athlete.preferences.max_runs_per_week, len(valid)
             )
-            if athlete.preferences.long_run_day and athlete.preferences.long_run_day not in valid:
+            if athlete.preferences.long_run_day and not set(long_run_days(athlete.preferences.long_run_day)) & set(valid):
                 # Only update if user explicitly had a fixed long-run day that is no longer valid
                 athlete.preferences.long_run_day = ""
             self.db.upsert_athlete(athlete)
